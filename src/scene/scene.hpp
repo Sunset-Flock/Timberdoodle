@@ -122,7 +122,6 @@ struct MeshGroupManifestEntry
     u32 mesh_lod_group_count = {};
     u32 loaded_mesh_lod_groups = {};
     bool fully_loaded_last_frame = {};
-    daxa::BlasId blas = {};
     std::string name = {};
 };
 
@@ -227,19 +226,15 @@ struct Scene
 
     /**
      * NOTES:
-     * -    growing and initializing the manifest on the gpu is recorded in the scene,
-     *      following UPDATES to the manifests are recorded from the asset processor
-     * - growing and initializing the manifest on the cpu is done when recording scene commands
+     * - the cpu manifests are written through scene_write; SceneRuntime::update uploads the dirty entries to the gpu
      * - the manifests only grow and are largely immutable on the cpu
-     * - specific cpu manifests will have 'runtime' data that is not immutable
-     * - the asset processor may update the immutable runtime data within the manifests
+     * - specific cpu manifests have 'runtime' data that SceneRuntime fills in as an asset becomes resident
      * - the cpu and gpu versions of the manifest will be different to reduce indirections on the gpu
      * - TODO: Make the task buffers real buffers grow with time, unfix their size!
      * */
     daxa::ExternalTaskBuffer _gpu_mesh_manifest = {};
     daxa::ExternalTaskBuffer _gpu_mesh_lod_group_manifest = {};
     daxa::ExternalTaskBuffer _gpu_mesh_group_manifest = {};
-    daxa::BufferId _gpu_mesh_group_indices_array_buffer = {};
     daxa::ExternalTaskBuffer _gpu_material_manifest = {};
     daxa::ExternalTaskBuffer _gpu_scratch_buffer = {};
     daxa::ExternalTaskBuffer _gpu_mesh_acceleration_structure_build_scratch_buffer = {};
@@ -250,7 +245,6 @@ struct Scene
     static constexpr u32 _indirections_count = (1 << 26);
     static constexpr u32 MAX_MESH_BLAS_BUILDS_PER_FRAME = 64;
 
-    daxa::BlasId _scene_blas = {};
     daxa::ExternalTaskBuffer _scene_as_indirections = {};
 
     daxa::Device _device = {};
@@ -295,12 +289,8 @@ struct Scene
     daxa::ExternalTaskBuffer cloud_volume_instances_buffer = {};
     void write_gpu_cloud_volume_instances_buffer(CPUCloudVolumeInstaces const& cloud_volume_instances);
 
-    void clear(std::unique_ptr<ThreadPool> & thread_pool);
-
     RenderEntitySlotMap _render_entities = {};
     std::vector<RenderEntityId> _dirty_render_entities = {};
-
-    std::vector<u32> _newly_completed_mesh_groups = {};
 
     // Root entity of each imported asset's entity sub-tree.
     std::vector<RenderEntityId> _root_render_entities = {};

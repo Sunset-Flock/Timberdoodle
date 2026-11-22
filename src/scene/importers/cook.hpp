@@ -16,8 +16,6 @@ struct SourceIndentifier
     u32 source_index = {};
     // The index of the slot inside the source's list of slots.
     u32 slot_index = {};
-    // The generation of the source.
-    u32 generation = {};
 };
 
 struct CookTask : Task

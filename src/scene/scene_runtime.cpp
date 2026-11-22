@@ -281,27 +281,13 @@ auto SceneRuntime::update(ThreadPool * thread_pool) -> daxa::ExecutableCommandLi
                     _mesh_as_build_queue.push_back(mesh_lod_manifest_index * MAX_MESHES_PER_LOD_GROUP + lod);
                 }
                 // Bump the owning mesh group's loaded count; if every mesh in it is now resident, mark it complete.
-                // A mesh can become resident before it is assigned to any mesh group (add_mesh_group runs after
-                // add_mesh), in which case there is nothing to bump yet - add_mesh_group counts it as loaded
+                // A mesh can become resident before it is assigned to any mesh group (create_mesh_groups runs after
+                // create_mesh_lod_groups), in which case there is nothing to bump yet - create_mesh_groups counts it as loaded
                 // once the group is created.
                 if (mesh_lod_group.mesh_group_manifest_index.has_value())
                 {
                     MeshGroupManifestEntry & mesh_group = _scene._mesh_group_manifest.at(mesh_lod_group.mesh_group_manifest_index.value());
                     mesh_group.loaded_mesh_lod_groups += 1;
-                    bool is_completely_loaded = true;
-                    u32 const range[] = {mesh_group.mesh_lod_group_manifest_indices_array_offset, mesh_group.mesh_lod_group_manifest_indices_array_offset + mesh_group.mesh_lod_group_count};
-                    for (u32 mesh_idx_array_idx = range[0]; mesh_idx_array_idx < range[1]; mesh_idx_array_idx++)
-                    {
-                        if (!_scene._mesh_lod_group_manifest.at(_scene._mesh_lod_group_manifest_indices.at(mesh_idx_array_idx)).runtime_data.has_value())
-                        {
-                            is_completely_loaded = false;
-                            break;
-                        }
-                    }
-                    if (is_completely_loaded)
-                    {
-                        _scene._newly_completed_mesh_groups.push_back(mesh_lod_group.mesh_group_manifest_index.value());
-                    }
                 }
             }
 

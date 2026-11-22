@@ -44,8 +44,6 @@ Scene::Scene(daxa::Device device, GPUContext * gpu_context)
 
 Scene::~Scene()
 {
-    if (!_scene_blas.is_empty()) { _device.destroy_blas(_scene_blas); }
-
     if (!_gpu_entity_meta.id().is_empty())
     {
         _device.destroy_buffer(_gpu_entity_meta.id());
@@ -120,14 +118,6 @@ Scene::~Scene()
     {
         _device.destroy_buffer(_scene_as_indirections.id());
         _scene_as_indirections = {};
-    }
-
-    for (auto & mesh_group : _mesh_group_manifest)
-    {
-        if (!mesh_group.blas.is_empty())
-        {
-            _device.destroy_blas(mesh_group.blas);
-        }
     }
 
     for (auto & mesh : _mesh_lod_group_manifest)
@@ -490,87 +480,4 @@ void Scene::write_gpu_cloud_volume_instances_buffer(CPUCloudVolumeInstaces const
     buffer_head.instance_aabbs += device_address;
     buffer_head.instances += device_address;
     std::memcpy(host_address, &buffer_head, sizeof(CloudVolumeInstancesBufferHead));
-}
-
-void Scene::clear(std::unique_ptr<ThreadPool> & thread_pool)
-{
-    // WARNING: Currently unused (no call site anywhere). Before wiring this up (e.g. an "unload
-    // scene" button), it must refuse to run - or wait - while a scene import (SceneRuntime's pending
-    // import) is in flight: SceneRuntime applying an import batch and any in-flight stream task would
-    // publish into manifest indices this wipes.
-
-    // for (auto &task : scene_load_tasks)
-    // {
-    //     thread_pool->block_on(task);
-    // }
-
-    // NOTE(grundlett): Destroy all GPU resources (from destructor)
-    {
-        if (!_gpu_mesh_group_indices_array_buffer.is_empty()) { _device.destroy_buffer(_gpu_mesh_group_indices_array_buffer); }
-        if (!_scene_blas.is_empty()) { _device.destroy_blas(_scene_blas); }
-
-        for (auto & mesh_group : _mesh_group_manifest)
-        {
-            if (!mesh_group.blas.is_empty())
-            {
-                _device.destroy_blas(mesh_group.blas);
-            }
-        }
-
-        for (auto & mesh : _mesh_lod_group_manifest)
-        {
-            if (mesh.runtime_data.has_value())
-            {
-                for (daxa_u32 lod = 0; lod < mesh.runtime_data.value().lod_count; ++lod)
-                {
-                    _device.destroy_buffer(std::bit_cast<daxa::BufferId>(mesh.runtime_data.value().lods[lod].mesh_buffer));
-                    if (!mesh.runtime_data.value().blas_lods[lod].is_empty())
-                    {
-                        _device.destroy_blas(mesh.runtime_data.value().blas_lods[lod]);
-                    }
-                }
-            }
-        }
-
-        for (auto & texture : _image_manifest)
-        {
-            if (texture.runtime_image.has_value())
-            {
-                _device.destroy_image(std::bit_cast<daxa::ImageId>(texture.runtime_image.value()));
-            }
-            // if (texture.secondary_runtime_texture.has_value())
-            // {
-            //     _device.destroy_image(std::bit_cast<daxa::ImageId>(texture.secondary_runtime_texture.value()));
-            // }
-        }
-
-        if (!mesh_instances_buffer.id().is_empty())
-        {
-            _device.destroy_buffer(mesh_instances_buffer.id());
-        }
-        mesh_instances_buffer.set_buffer({});
-    }
-
-    // NOTE(grundlett): clear all state
-    {
-        _render_entities.clear();
-        _dirty_render_entities.clear();
-        _newly_completed_mesh_groups.clear();
-
-        _root_render_entities.clear();
-        _image_manifest.clear();
-        _material_manifest.clear();
-        _mesh_lod_group_manifest.clear();
-        _mesh_lod_group_manifest_indices.clear();
-        _mesh_group_manifest.clear();
-        _point_lights.clear();
-        _spot_lights.clear();
-
-        // Discard any pending dirty indices; the manifests they referred to are gone.
-        _dirty_material_indices.clear();
-        _dirty_mesh_lod_group_indices.clear();
-        _dirty_mesh_group_indices.clear();
-        _dirty_texture_indices.clear();
-        _dirty_mesh_lod_group_streaming_indices.clear();
-    }
 }

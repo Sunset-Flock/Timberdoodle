@@ -175,11 +175,6 @@ auto create_mesh_groups(Scene & scene, std::span<MeshGroupWrite const> mesh_grou
                 entry.loaded_mesh_lod_groups += 1;
             }
         }
-        bool const is_completely_loaded = entry.loaded_mesh_lod_groups == entry.mesh_lod_group_count;
-        if (is_completely_loaded)
-        {
-            scene._newly_completed_mesh_groups.push_back(mesh_group_manifest_index);
-        }
         scene._mesh_group_manifest.push_back(std::move(entry));
         scene._dirty_mesh_group_indices.push_back(mesh_group_manifest_index);
     }

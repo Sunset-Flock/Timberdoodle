@@ -131,7 +131,7 @@ auto Importer::request_import(std::filesystem::path const & path, std::vector<Sl
     _sources.push_back(ImportedSource{.path = path});
     u32 const source_index = registered->second;
 
-    DEBUG_MSG(fmt::format("[Importer] dispatching source {} generation {} '{}'", source_index, _sources.at(source_index).generation, path.string()));
+    DEBUG_MSG(fmt::format("[Importer] dispatching source {} '{}'", source_index, path.string()));
 
     auto task = backend_it->parse(SourceImportRequest{
         .path = path,
@@ -312,7 +312,7 @@ void Importer::dispatch_cooks(u32 source_index)
     for (u32 slot_index = 0; slot_index < s_cast<u32>(source.mesh_cook_inputs.size()); ++slot_index)
     {
         MeshImporterData const & importer_data = source.mesh_cook_inputs[slot_index];
-        SourceIndentifier const slot = {.source_index = source_index, .slot_index = slot_index, .generation = source.generation};
+        SourceIndentifier const slot = {.source_index = source_index, .slot_index = slot_index};
 
         DEBUG_MSG(fmt::format("[Importer] dispatching mesh cook for '{}'", importer_data.indices.location.file.string()));
         auto task = cook_mesh(importer_data, slot);
@@ -323,7 +323,7 @@ void Importer::dispatch_cooks(u32 source_index)
     // ============================================= Images =============================================
     for (u32 slot_index = 0; slot_index < s_cast<u32>(source.image_cook_inputs.size()); ++slot_index)
     {
-        SourceIndentifier const slot = {.source_index = source_index, .slot_index = slot_index, .generation = source.generation};
+        SourceIndentifier const slot = {.source_index = source_index, .slot_index = slot_index};
         std::shared_ptr<CookTask> task = {};
 
         std::visit([&](auto const & importer_data)
@@ -353,9 +353,6 @@ void Importer::dispatch_cooks(u32 source_index)
 void Importer::resolve_cook(Scene & scene, CookTask & cook)
 {
     ImportedSource & source = _sources.at(cook.identifier.source_index);
-
-    // The source has been updated and so nothing guarantees this cook is correct.
-    if (cook.identifier.generation != source.generation) { return; }
 
     source.outstanding_cooks -= 1;
     if (source.outstanding_cooks == 0) { source.stage = ImportStage::COOKED; }
