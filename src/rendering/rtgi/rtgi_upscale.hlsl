@@ -4,7 +4,8 @@
 
 #include "shader_lib/transform.hlsl"
 #include "shader_lib/misc.hlsl"
-#include "shader_lib/pack_unpack.hlsl"
+#include "shader_lib/color_pack_unpack.hlsl"
+#include "shader_lib/octahedral.hlsl"
 #include "rtgi_shared.hlsl"
 #include "rtgi_hash_grid_shared.hlsl"
 #include "shader_lib/debug.glsl"

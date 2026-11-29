@@ -13,48 +13,6 @@
 #include "../../shader_lib/raytracing.hlsl"
 #include "../../shader_lib/SH.hlsl"
 
-func octahedtral_texel_wrap(int2 index, int resolution) -> int2
-{
-    // Octahedral texel clamping is very strange..
-    if (index.y >= resolution)
-    {
-        // Flip y on the edge of the texture
-        index.y = (resolution-1) - (index.y-resolution);
-
-        // Flip x on the middle of the texture.
-        index.x = resolution - 1 - index.x;
-    }
-    
-    if (index.y < 0)
-    {
-        // Flip y on the edge of the texture
-        index.y = -index.y - 1;
-
-        // Flip x on the middle of the texture.
-        index.x = resolution - 1 - index.x;
-    }
-
-    if (index.x >= resolution)
-    {
-        // Flip x on the edge of the texture
-        index.x = (resolution-1) - (index.x-resolution);
-
-        // Flip y on the middle of the texture.
-        index.y = resolution - 1 - index.y;
-    }
-    
-    if (index.x < 0)
-    {
-        // Flip x on the edge of the texture
-        index.x = -index.x - 1;
-
-        // Flip y on the middle of the texture.
-        index.y = resolution - 1 - index.y;
-    }
-
-    return index;
-}
-
 __generic<let N : uint>
 func write_probe_texel_with_border(RWTexture2DArray<vector<float,N>> tex, int2 probe_res, int3 base_index, int2 probe_texel, vector<float, N> value, uint layer_offset = 0)
 {
@@ -431,7 +389,7 @@ func entry_update_probe_visibility(
     for (int x = 0; x < relevant_texel_range; ++x)
     {
         int2 probe_trace_tex_index = (int2(x,y) + probe_trace_index_min);
-        probe_trace_tex_index = octahedtral_texel_wrap(probe_trace_tex_index, reg_settings.probe_trace_resolution);
+        probe_trace_tex_index = octahedral_texel_wrap(probe_trace_tex_index, reg_settings.probe_trace_resolution);
         float2 trace_tex_uv = (probe_trace_tex_index + trace_texel_noise) * rcp_s;
         float3 trace_direction = pgi_probe_uv_to_probe_normal(trace_tex_uv); // Trace direction is identical to the one used in tracer.
         float cos_weight = (dot(trace_direction, probe_texel_normal));        

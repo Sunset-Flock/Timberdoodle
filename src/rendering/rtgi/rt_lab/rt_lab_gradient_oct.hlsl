@@ -4,6 +4,7 @@
 
 #include "rt_lab_shared.hlsl"
 #include "shader_lib/debug.glsl"
+#include "shader_lib/octahedral.hlsl"
 
 // The exposed radiance floor of the log ratio and of the bins' variance: the gradient's one perceptual floor (rt_lab_shared.hlsl).
 #define RT_LAB_GRADIENT_OCT_FLOOR RT_LAB_GRADIENT_PERCEPTUAL_FLOOR
@@ -318,43 +319,6 @@ func rt_lab_gradient_oct_color(float4 convolved) -> float3
     return stops > 0.0f ? lerp(grey, float3(1.0f, 0.15f, 0.05f), stops) : lerp(grey, float3(0.05f, 0.3f, 1.0f), -stops);
 }
 
-// Octahedral texel wrapping across the map edges (identical to octahedtral_texel_wrap in pgi_update.hlsl, which can not be
-// included here): a texel just outside an edge is the mirrored texel on the other side, for taps at most one texel outside.
-func rt_lab_gradient_oct_texel_wrap(int2 index, int resolution) -> int2
-{
-    if (index.y >= resolution)
-    {
-        // Flip y on the edge of the texture
-        index.y = (resolution - 1) - (index.y - resolution);
-
-        // Flip x on the middle of the texture.
-        index.x = resolution - 1 - index.x;
-    }
-
-    if (index.y < 0)
-    {
-        index.y = -index.y - 1;
-        index.x = resolution - 1 - index.x;
-    }
-
-    if (index.x >= resolution)
-    {
-        // Flip x on the edge of the texture
-        index.x = (resolution - 1) - (index.x - resolution);
-
-        // Flip y on the middle of the texture.
-        index.y = resolution - 1 - index.y;
-    }
-
-    if (index.x < 0)
-    {
-        index.x = -index.x - 1;
-        index.y = resolution - 1 - index.y;
-    }
-
-    return index;
-}
-
 func rt_lab_gradient_oct_load_convolved(uint level, uint2 texel) -> float4
 {
     return level == 0u ? rt_lab_gradient_oct_resolve_push.attach.convolved0.get()[texel]
@@ -403,7 +367,7 @@ func rt_lab_gradient_oct_lookup(uint level, uint2 area, float3 direction) -> flo
     {
         const int2 offset = int2(i & 1u, i >> 1u);
         const float2 bilinear = lerp(1.0f - fraction, fraction, float2(offset));
-        const int2 texel = rt_lab_gradient_oct_texel_wrap(base + offset, RT_LAB_GRADIENT_OCT);
+        const int2 texel = octahedral_texel_wrap(base + offset, RT_LAB_GRADIENT_OCT);
         const uint2 map_texel = area * RT_LAB_GRADIENT_OCT + uint2(texel);
         const float4 convolved = rt_lab_gradient_oct_load_convolved(level, map_texel);
         const float weight = bilinear.x * bilinear.y * convolved.z;

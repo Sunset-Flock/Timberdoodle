@@ -4,6 +4,7 @@
 
 #include "shader_shared/shared.inl"
 #include "shader_shared/geometry.inl"
+#include "shader_lib/octahedral.hlsl"
 
 func firstbitlow_uint4(uint4 v) -> uint
 {
@@ -160,47 +161,6 @@ func AtomicAddU64(__ref uint64_t dest, uint64_t value) -> uint64_t
     return original_value;
 }
 
-/// ===== From Shadertoy: https://www.shadertoy.com/view/llfcRl =====
-
-uint packSnorm2x12(float2 v) 
-{ 
-    uint2 d = uint2(round(2047.5 + v*2047.5));
-    return d.x|(d.y<<12u);
-}
-
-float2 unpackSnorm2x12(uint d) 
-{
-    return float2(uint2(d,d>>12)&4095u)/2047.5 - 1.0;
-}
-
-float msign( float v )
-{
-    return (v.x>=0.0) ? 1.0 : -1.0;
-}
-
-float2 msign2( float2 v )
-{
-    return float2( (v.x>=0.0) ? 1.0 : -1.0, 
-                 (v.y>=0.0) ? 1.0 : -1.0 );
-}
-
-uint compress_normal_octahedral_24( in float3 nor )
-{
-    nor /= ( abs( nor.x ) + abs( nor.y ) + abs( nor.z ) );
-    nor.xy = (nor.z >= 0.0) ? nor.xy : (1.0-abs(nor.yx))*msign2(nor.xy);
-    return packSnorm2x12(nor.xy);
-}
-
-float3 uncompress_normal_octahedral_24( uint data )
-{
-    float2 v = unpackSnorm2x12(data);
-    float3 nor = float3(v, 1.0 - abs(v.x) - abs(v.y));
-    float t = max(-nor.z,0.0);
-    nor.x += (nor.x>0.0)?-t:t;
-    nor.y += (nor.y>0.0)?-t:t;
-    return normalize( nor );
-}
-
 // Normal + roughness in one uint: 24-bit octahedral normal (12:12) + 8-bit unorm roughness in the top byte.
 uint pack_normal_roughness( float3 nor, float roughness )
 {
@@ -215,47 +175,6 @@ float3 unpack_normal_roughness_normal( uint data )
 float unpack_normal_roughness_roughness( uint data )
 {
     return float(data >> 24u) * (1.0f / 255.0f);
-}
-
-uint compress_normal_octahedral_32( in float3 nor )
-{
-    nor.xy /= ( abs( nor.x ) + abs( nor.y ) + abs( nor.z ) );
-    nor.xy  = (nor.z >= 0.0) ? nor.xy : (1.0-abs(nor.yx))*msign2(nor.xy);
-    uint2 d = uint2(round(32767.5 + nor.xy*32767.5));  
-    return d.x|(d.y<<16u);
-}
-
-float3 uncompress_normal_octahedral_32( uint data )
-{
-    uint2 iv = uint2( data, data>>16u ) & 65535u;
-    float2 v = float2(iv)/32767.5 - 1.0;
-    float3 nor = float3(v, 1.0 - abs(v.x) - abs(v.y));
-    float t = max(-nor.z,0.0);
-    nor.x += (nor.x>0.0)?-t:t;
-    nor.y += (nor.y>0.0)?-t:t;
-    return normalize( nor );
-}
-
-
-float2 map_octahedral(float3 nor) {
-    const float fac = 1.0f / (abs(nor.x) + abs(nor.y) + abs(nor.z));
-    nor.x *= fac;
-    nor.y *= fac;
-    if (nor.z < 0.0f) {
-        const float2 temp = nor.xy;
-        nor.x = (1.0f - abs(temp.y)) * msign(temp.x);
-        nor.y = (1.0f - abs(temp.x)) * msign(temp.y);
-    }
-    return float2(nor.x, nor.y) * 0.5f + 0.5f;
-}
-
-float3 unmap_octahedral(float2 v) {
-    v = v * 2.0f - 1.0f;
-    float3 nor = float3(v, 1.0f - abs(v.x) - abs(v.y)); // Rune Stubbe's version,
-    float t = max(-nor.z, 0.0f);                        // much faster than original
-    nor.x += (nor.x > 0.0f) ? -t : t;                   // implementation of this
-    nor.y += (nor.y > 0.0f) ? -t : t;                   // technique
-    return normalize(nor);
 }
 
 float interpolate_float(daxa_f32vec3 derivator, float v0, float v1, float v2)
