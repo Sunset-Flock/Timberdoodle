@@ -913,7 +913,7 @@ void entry_main_cs(
             ambient_occlusion = lerp(AT.ao_image.get().Load(index).r, 1.0f, 0.001f);
         }
 
-        // Indirect specular: pre-filtered incoming radiance from the RTGI specular channel. Without it, fall back
+        // Indirect specular: pre-filtered incoming specular radiance when a specular denoiser provides it (RTGI does not). Without it, fall back
         // to the indirect irradiance / PI (a fully rough, uniformly lit environment approximation).
         float3 indirect_specular_radiance = indirect_lighting * M_FRAC_1_PI * ambient_occlusion;
 
@@ -922,7 +922,7 @@ void entry_main_cs(
         {
             indirect_lighting = AT.rtgi_per_pixel_diffuse.get()[int3(index,0)].rgb * rcp(M_FRAC_1_PI);
             indirect_specular_radiance = indirect_lighting * M_FRAC_1_PI * ambient_occlusion;
-            if (AT.globals.rtgi_settings.specular_enabled != 0 && !AT.rtgi_per_pixel_specular.id.is_empty())
+            if (!AT.rtgi_per_pixel_specular.id.is_empty())
             {
                 indirect_specular_radiance = AT.rtgi_per_pixel_specular.get()[int3(index,0)].rgb;
             }

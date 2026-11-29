@@ -11,13 +11,6 @@
 
 [[vk::push_constant]] RtgiUpscalePush rtgi_upscale_push;
 
-// Hack: where the specular upscale finds almost no matching half-res taps (total weight -> 0), the reflection
-// falls back to a LENIENT blend of the same 9 taps: tent x view-space distance falloff x a very soft detail
-// normal weight ((dot * 0.5 + 0.5)^2, never 0 for any orientation). No gloss weight, no non-directional cutoff.
-// Blends in linearly below RTGI_UPSCALE_SPECULAR_LENIENT_FALLBACK_WEIGHT (tent weights sum to 1 for a full match).
-#define RTGI_UPSCALE_SPECULAR_LENIENT_FALLBACK 1
-#define RTGI_UPSCALE_SPECULAR_LENIENT_FALLBACK_WEIGHT 0.1f
-
 // Experimental (settings.upscale_wide_footprint): use the whole 3x3 half-res footprint. The default tent (5/16, 10/16, 1/16 per axis) gives the far
 // side taps almost no weight, so effectively only ~2x2 half-res texels reconstruct a full-res pixel. With this on, the
 // per-axis weights are a Gaussian (sigma RTGI_UPSCALE_WIDE_FOOTPRINT_SIGMA half-res px) of the true distance from the
@@ -35,8 +28,7 @@ groupshared float2 gs_half_diffuse2_preload[GS_PRELOAD_WIDTH][GS_PRELOAD_WIDTH];
 groupshared float4 gs_half_normals_preload[GS_PRELOAD_WIDTH][GS_PRELOAD_WIDTH];
 groupshared float4 gs_half_vs_positions[GS_PRELOAD_WIDTH][GS_PRELOAD_WIDTH];
 groupshared float gs_half_samplecount[GS_PRELOAD_WIDTH][GS_PRELOAD_WIDTH];
-groupshared float4 gs_half_specular_preload[GS_PRELOAD_WIDTH][GS_PRELOAD_WIDTH];
-groupshared float4 gs_half_specular_normal_roughness[GS_PRELOAD_WIDTH][GS_PRELOAD_WIDTH]; // .xyz specular normal, .w roughness
+groupshared float3 gs_half_detail_normals[GS_PRELOAD_WIDTH][GS_PRELOAD_WIDTH]; // half-res detail normal (upscale_sharp_weights)
 
 [shader("compute")]
 [numthreads(RTGI_UPSCALE_X,RTGI_UPSCALE_Y,1)]
@@ -48,15 +40,13 @@ func entry_upscale(uint2 dtid : SV_DispatchThreadID, uint in_group_index : SV_Gr
     // Convergence statistics: the accumulate pass (before this one) summed them.
     if (all(dtid == uint2(0, 0)))
     {
-        push.attach.globals.readback.rtgi_convergence_diffuse_sum = push.attach.ray_counters->convergence_diffuse_sum;
-        push.attach.globals.readback.rtgi_convergence_specular_sum = push.attach.ray_counters->convergence_specular_sum;
+        push.attach.globals.readback.rtgi_convergence_sum = push.attach.ray_counters->convergence_sum;
         push.attach.globals.readback.rtgi_convergence_pixels = push.attach.ray_counters->convergence_pixels;
         push.attach.globals.readback.rtgi_revived_pixels = push.attach.ray_counters->revived_pixels;
         push.attach.globals.readback.rtgi_revived_samples = push.attach.ray_counters->revived_samples;
         for (uint b = 0u; b < RTGI_CONVERGENCE_BUCKETS; ++b)
         {
-            push.attach.globals.readback.rtgi_convergence_histogram_diffuse[b] = push.attach.ray_counters->convergence_histogram_diffuse[b];
-            push.attach.globals.readback.rtgi_convergence_histogram_specular[b] = push.attach.ray_counters->convergence_histogram_specular[b];
+            push.attach.globals.readback.rtgi_convergence_histogram[b] = push.attach.ray_counters->convergence_histogram[b];
         }
     }
 
@@ -106,10 +96,7 @@ func entry_upscale(uint2 dtid : SV_DispatchThreadID, uint in_group_index : SV_Gr
                 const float2 cocg = half_res_diffuse2_tex[load_index];
                 gs_half_diffuse_preload[preload_index.x][preload_index.y] = sh_y;
                 gs_half_diffuse2_preload[preload_index.x][preload_index.y] = cocg;
-                gs_half_specular_preload[preload_index.x][preload_index.y] = push.attach.specular_half_res.get()[load_index];
-                const uint normal_roughness = push.attach.specular_normal_roughness_half_res.get()[load_index];
-                gs_half_specular_normal_roughness[preload_index.x][preload_index.y] = float4(
-                    unpack_normal_roughness_normal(normal_roughness), unpack_normal_roughness_roughness(normal_roughness));
+                gs_half_detail_normals[preload_index.x][preload_index.y] = unpack_normal_roughness_normal(push.attach.half_res_normal_roughness.get()[load_index]);
                 
                 const float3 half_normal = uncompress_normal_octahedral_32(half_res_face_normal_tex[load_index]);
                 gs_half_normals_preload[preload_index.x][preload_index.y] = float4(half_normal, 0.0f);
@@ -158,16 +145,6 @@ func entry_upscale(uint2 dtid : SV_DispatchThreadID, uint in_group_index : SV_Gr
         const float3 tent_weights_y = rtgi_subpixel_index.y == 0 ? weights_left : weights_left.zyx;
         float4 acc_diffuse = float4( 0.0f, 0.0f, 0.0f, 0.0f );
         float2 acc_diffuse2 = float2( 0.0f, 0.0f );
-        float4 acc_specular = float4( 0.0f, 0.0f, 0.0f, 0.0f );
-        float4 fallback_acc_specular = float4( 0.0f, 0.0f, 0.0f, 0.0f );
-        // Specular gets its own weights: the full-res DETAIL normal against each tap's half-res specular normal, as
-        // sharp as the lobe (roughness of the nearest half-res texel). Keeps normal-map detail in reflections.
-        float4 acc_specular_detail = float4( 0.0f, 0.0f, 0.0f, 0.0f );
-        float acc_specular_detail_weight = 0.0f;
-        float4 lenient_acc_specular = float4( 0.0f, 0.0f, 0.0f, 0.0f );
-        float lenient_acc_weight = 0.0f;
-        const int2 nearest_gs_index = in_group_id/2 + int2(1,1);
-        const float pixel_specular_roughness = gs_half_specular_normal_roughness[nearest_gs_index.x][nearest_gs_index.y].w;
         float acc_weight = 0.0f;
         float4 fallback_acc_diffuse = float4( 0.0f, 0.0f, 0.0f, 0.0f );
         float2 fallback_acc_diffuse2 = float2( 0.0f, 0.0f );
@@ -205,7 +182,7 @@ func entry_upscale(uint2 dtid : SV_DispatchThreadID, uint in_group_index : SV_Gr
                     // Nearest taps dominate, mismatching planes fade out smoothly, normal map detail separates texels.
                     kernel_weight = square(tent_weight);
                     geometry_weight = geometry_weight * exp(-0.5f * square(plane_distance_px));
-                    const float3 sample_detail_normal = gs_half_specular_normal_roughness[sample_gs_index.x][sample_gs_index.y].xyz;
+                    const float3 sample_detail_normal = gs_half_detail_normals[sample_gs_index.x][sample_gs_index.y];
                     normal_weight *= square(square(saturate(dot(sample_detail_normal, pixel_detail_normal))));
                 }
                 const float weight = kernel_weight * geometry_weight * normal_weight;
@@ -222,13 +199,6 @@ func entry_upscale(uint2 dtid : SV_DispatchThreadID, uint in_group_index : SV_Gr
                     acc_diffuse += diffuse_weight * sample_sh_y;
                     acc_diffuse2 += diffuse_weight * sample_cocg;
                     acc_diffuse_weight += diffuse_weight;
-                    const float4 sample_specular = gs_half_specular_preload[sample_gs_index.x][sample_gs_index.y];
-                    acc_specular += weight * sample_specular;
-                    const float3 sample_specular_normal = gs_half_specular_normal_roughness[sample_gs_index.x][sample_gs_index.y].xyz;
-                    const float specular_weight = kernel_weight * geometry_weight *
-                        rtgi_specular_normal_weight(pixel_detail_normal, sample_specular_normal, pixel_specular_roughness);
-                    acc_specular_detail += specular_weight * sample_specular;
-                    acc_specular_detail_weight += specular_weight;
                     acc_weight += weight;
                     acc_geo_weight += geometry_weight;
 
@@ -237,12 +207,7 @@ func entry_upscale(uint2 dtid : SV_DispatchThreadID, uint in_group_index : SV_Gr
                     const float fallback_weight = tent_weight * vs_dst_weight * (0.1f + max(0.0f, dot(sample_face_normal, pixel_face_normal)));
                     fallback_acc_diffuse += fallback_weight * sample_sh_y;
                     fallback_acc_diffuse2 += fallback_weight * sample_cocg;
-                    fallback_acc_specular += fallback_weight * sample_specular;
                     fallback_acc_weight += fallback_weight;
-
-                    const float lenient_weight = tent_weight * vs_dst_weight * square(saturate(dot(pixel_detail_normal, sample_specular_normal) * 0.5f + 0.5f));
-                    lenient_acc_specular += lenient_weight * sample_specular;
-                    lenient_acc_weight += lenient_weight;
                 }
             }
         }
@@ -250,7 +215,6 @@ func entry_upscale(uint2 dtid : SV_DispatchThreadID, uint in_group_index : SV_Gr
         // Write upscaled diffuse:
         float4 upscaled_sh_y = float4( 0.0f, 0.0f, 0.0f, 0.0f );
         float2 upscaled_cocg = float2( 0.0f, 0.0f );
-        float4 upscaled_specular = float4( 0.0f, 0.0f, 0.0f, 0.0f );
         // Only fall back when NO half-res tap matched this full-res pixel's surface (e.g. thin geometry that
         // does not exist at half res). Normalizing a zero weight sum would otherwise output black.
         if (acc_weight > 1e-5f)
@@ -259,17 +223,15 @@ func entry_upscale(uint2 dtid : SV_DispatchThreadID, uint in_group_index : SV_Gr
             const bool use_diffuse_weight_sum = push.atrous_final != 0 && acc_diffuse_weight > 1e-8f;
             upscaled_sh_y = use_diffuse_weight_sum ? acc_diffuse * rcp(acc_diffuse_weight) : acc_diffuse * rcp(acc_weight + 0.0000001f);
             upscaled_cocg = use_diffuse_weight_sum ? acc_diffuse2 * rcp(acc_diffuse_weight) : acc_diffuse2 * rcp(acc_weight + 0.0000001f);
-            upscaled_specular = acc_specular * rcp(acc_weight + 0.0000001f);
         }
         else
         {
             upscaled_sh_y = fallback_acc_diffuse * rcp(fallback_acc_weight + 0.0000001f);
             upscaled_cocg = fallback_acc_diffuse2 * rcp(fallback_acc_weight + 0.0000001f);
-            upscaled_specular = fallback_acc_specular * rcp(fallback_acc_weight + 0.0000001f);
         }
         // Diffuse hash grid fallback: weakly matched pixels (matched weight below RTGI_UPSCALE_HASH_GRID_FALLBACK_WEIGHT)
         // blend towards the hash grid cell at their own full-res position (same key math as the half-res query, no
-        // insert); unmatched pixels take the cell fully instead of the lenient weights. Specular is not in the grid.
+        // insert); unmatched pixels take the cell fully.
         const float grid_trust = saturate(acc_weight / RTGI_UPSCALE_HASH_GRID_FALLBACK_WEIGHT);
         if (grid_trust < 1.0f && rtgi_settings.upscale_enabled && rtgi_settings.hash_grid_enabled != 0 && uint64_t(push.attach.hash_grid) != 0)
         {
@@ -289,30 +251,7 @@ func entry_upscale(uint2 dtid : SV_DispatchThreadID, uint in_group_index : SV_Gr
             const int2 sample_gs_index = in_group_id/2 + int2(1,1);
             upscaled_sh_y = gs_half_diffuse_preload[sample_gs_index.x][sample_gs_index.y];
             upscaled_cocg = gs_half_diffuse2_preload[sample_gs_index.x][sample_gs_index.y];
-            upscaled_specular = gs_half_specular_preload[sample_gs_index.x][sample_gs_index.y];
         }
-        // Prefer the detail-normal weighted specular; keep the diffuse-style weights as the fallback when no
-        // half-res tap matches the full-res detail normal (thin details, strong normal maps).
-        if (rtgi_settings.upscale_enabled && rtgi_settings.specular_upscale_detail_weighting != 0 && acc_specular_detail_weight > 1e-4f)
-        {
-            upscaled_specular = acc_specular_detail * rcp(acc_specular_detail_weight);
-        }
-        float3 specular_radiance = upscaled_specular.rgb;
-        // Total weight of the taps the specular result was built from (detail weights when they are in use).
-        const float specular_total_weight = rtgi_settings.specular_upscale_detail_weighting != 0 ? acc_specular_detail_weight : acc_weight;
-#if RTGI_UPSCALE_SPECULAR_LENIENT_FALLBACK
-        if (rtgi_settings.upscale_enabled && lenient_acc_weight > 1e-6f)
-        {
-            const float specular_trust = saturate(specular_total_weight / RTGI_UPSCALE_SPECULAR_LENIENT_FALLBACK_WEIGHT);
-            if (specular_trust < 1.0f)
-            {
-                const float3 lenient_specular = lenient_acc_specular.rgb / lenient_acc_weight;
-                specular_radiance = lerp(lenient_specular, specular_radiance, specular_trust);
-            }
-        }
-#endif
-        push.attach.specular_resolved.get()[dtid] = float4(specular_radiance / RTGI_RADIANCE_SCALE, 1.0f);
-
         if (rtgi_settings.sh_resolve_enabled)
         {
             upscaled_diffuse = sh_resolve_diffuse(upscaled_sh_y, upscaled_cocg, pixel_detail_normal);

@@ -179,7 +179,8 @@ struct TasksRtgiInfo
 struct TasksRtgiMainResult
 {
     daxa::TaskImageView opaque_diffuse = {};
-    // Full-res pre-filtered (lobe-averaged) incoming specular radiance. Multiply by the env BRDF to shade.
+    // Full-res pre-filtered (lobe-averaged) incoming specular radiance. Multiply by the env BRDF to shade. Null for RTGI
+    // (no specular signal; a separate specular denoiser will fill it): shade_opaque then uses its diffuse based fallback.
     daxa::TaskImageView opaque_specular = {};
 };
 auto tasks_rtgi_main(TasksRtgiInfo const & info) -> TasksRtgiMainResult;

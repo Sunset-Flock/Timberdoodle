@@ -257,7 +257,7 @@ func rt_lab_depth_subpixel(float depth) -> uint
 
 // Launch data of a lab pixel's diffuse rays: returns the origin, writes the pixel's surface point and the ray t min.
 // Shared by the trace and the temporal gradient selection (gather), which records it for the next frame's re-trace.
-// RTGI ray start (rtgi_load_trace_pixel + rtgi_specular_ray_desc, rtgi_trace.hlsl): ws_px_size =
+// Same start as the old RTGI specular rays (rtgi_load_trace_pixel + the removed rtgi_specular_ray_desc): ws_px_size =
 // rtgi_half_res_pixel_width_ws (half res pixel width, at full AND half res lab), origin = rt_calc_ray_start - primary_ray
 // * ws_px_size + face_normal * ws_px_size, t min = ws_px_size * 0.5.
 // Half res: the position is the representative's depth at its OWN full res sub-pixel (rt_lab_depth_subpixel), NOT at the

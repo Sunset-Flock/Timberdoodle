@@ -296,7 +296,7 @@ func entry_rt_lab_distribute(uint2 dtid : SV_DispatchThreadID, uint2 gtid : SV_G
     }
 
     const int debug_mode = push.attach.globals.settings.debug_draw_mode;
-    if (debug_mode == DEBUG_DRAW_MODE_RTGI_DIFFUSE_RAYS_SHOT || debug_mode == DEBUG_DRAW_MODE_RTGI_TOTAL_RAYS_SHOT)
+    if (debug_mode == DEBUG_DRAW_MODE_RTGI_RAYS_SHOT)
     {
         // Rays per pixel, full heat = max_rays_per_pixel.
         const uint resolution_scale = max(push.attach.globals.settings.render_target_size.x / push.size.x, 1u);

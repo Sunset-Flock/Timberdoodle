@@ -32,10 +32,8 @@ uint bayer_8x8(uint x, uint y)
     return 16u * bayer_m2(x, y) + 4u * bayer_m2(x >> 1u, y >> 1u) + bayer_m2(x >> 2u, y >> 2u);
 }
 
-groupshared uint gs_desired[TILE_THREADS]; // desired total rays (diffuse + specular) per thread (0=sky/oob)
-groupshared uint gs_desired_specular[TILE_THREADS]; // the specular part of gs_desired
-groupshared uint gs_actual[TILE_THREADS];  // rays allocated to each thread after budgeting (diffuse + specular)
-groupshared uint gs_actual_specular[TILE_THREADS]; // the specular part of gs_actual
+groupshared uint gs_desired[TILE_THREADS]; // desired rays per thread (0=sky/oob)
+groupshared uint gs_actual[TILE_THREADS];  // rays allocated to each thread after budgeting
 groupshared uint gs_offset[TILE_THREADS];  // exclusive prefix sum of gs_actual within the tile
 groupshared uint gs_base_offset;           // global ray list offset reserved for this tile
 groupshared uint gs_tile_total;            // total rays allocated to this tile (for per-tile debug viz)
@@ -63,15 +61,7 @@ func entry_distribute_rays(uint2 gtid : SV_GroupThreadID, uint2 gid : SV_GroupID
         reprojected_sample_count = rtgi_unpack_normal_count(push.attach.rtgi_sample_count.get()[pixel_xy]);
 
     const bool is_geo = in_bounds && reprojected_sample_count >= 0.0f; // sky has reprojected_sample_count < 0
-    RtgiRayDemand demand = { 0u, 0u };
-    if (is_geo)
-    {
-        const float4 impact_factors = push.attach.ray_impact.get()[pixel_xy];
-        const RtgiRayImpact impact = { rtgi_unpack_ray_impact_factor(impact_factors.x), rtgi_unpack_ray_impact_factor(impact_factors.y), rtgi_unpack_ray_impact_factor(impact_factors.z) };
-        demand = rtgi_calc_ray_demand(reprojected_sample_count, push.attach.specular_sample_count.get()[pixel_xy], impact, rtgi_settings);
-    }
-    gs_desired[slot] = demand.diffuse + demand.specular;
-    gs_desired_specular[slot] = demand.specular;
+    gs_desired[slot] = is_geo ? rtgi_calc_ray_demand(reprojected_sample_count, rtgi_settings) : 0u;
 
     GroupMemoryBarrierWithGroupSync();
 
@@ -102,16 +92,13 @@ func entry_distribute_rays(uint2 gtid : SV_GroupThreadID, uint2 gid : SV_GroupID
         if (!rtgi_settings.use_ray_redistribution)
         {
             // Redistribution off: every geometry pixel traces the exact same fixed number of rays
-            // (calc_fixed_ray_split), with no demand weighting, tile proportionality, or rotation.
+            // (calc_fixed_rays_per_pixel), with no demand weighting, tile proportionality, or rotation.
             uint lane_sum = 0u;
             for (uint e = 0u; e < epl; ++e)
             {
                 const uint i = lane * epl + e;
-                uint fixed_total, fixed_specular;
-                calc_fixed_ray_split(ray_pct, gs_desired_specular[i] > 0u, fixed_total, fixed_specular);
-                const uint actual_i = gs_desired[i] > 0u ? fixed_total : 0u;
+                const uint actual_i = gs_desired[i] > 0u ? calc_fixed_rays_per_pixel(ray_pct) : 0u;
                 gs_actual[i] = actual_i;
-                gs_actual_specular[i] = gs_desired[i] > 0u ? fixed_specular : 0u;
                 lane_sum += actual_i;
             }
             const uint lane_base = WavePrefixSum(lane_sum); // exclusive prefix of block totals
@@ -128,7 +115,7 @@ func entry_distribute_rays(uint2 gtid : SV_GroupThreadID, uint2 gid : SV_GroupID
         {
             // Redistribution on: a BASE distribution + an EXTRA distribution under one hard budget.
             //
-            //  * BASE: the request is min_ray_budget per signal per pixel. That coverage is paid first, at a
+            //  * BASE: the request is min_ray_budget per pixel. That coverage is paid first, at a
             //    uniform fraction across the whole screen (every tile gives the same fraction of its pixels a
             //    base ray, Bayer dithered).
             //
@@ -147,13 +134,13 @@ func entry_distribute_rays(uint2 gtid : SV_GroupThreadID, uint2 gid : SV_GroupID
             const uint total_desired = total_geo + total_extra;
             if (all(gid == uint2(0, 0)) && lane == 0u)
             {
-                // Base request = min_ray_budget per signal per pixel (see the drain below).
+                // Base request = min_ray_budget per pixel (see the drain below).
                 push.attach.globals.readback.rtgi_requested_base_rays = uint(float(total_geo) * min_budget + 0.5f);
                 push.attach.globals.readback.rtgi_requested_extra_rays = total_extra;
                 push.attach.globals.readback.rtgi_ray_budget = total_budget;
             }
             // HARD budget: the frame never shoots more than total_budget rays. The base REQUEST is only
-            // min_ray_budget per signal per pixel: that much base coverage is paid first, the extras get the rest
+            // min_ray_budget per pixel: that much base coverage is paid first, the extras get the rest
             // of the budget, and whatever the extras leave raises the base coverage above min_ray_budget (up to
             // full). The base dither can round up by one pixel (<= 2 rays) per tile, so that slack is reserved up
             // front; every other step rounds down.
@@ -177,7 +164,6 @@ func entry_distribute_rays(uint2 gtid : SV_GroupThreadID, uint2 gid : SV_GroupID
                     const uint i = lane * epl + e;
                     const uint actual_i = gs_desired[i];
                     gs_actual[i] = actual_i;
-                    gs_actual_specular[i] = gs_desired_specular[i];
                     lane_sum += actual_i;
                 }
                 const uint lane_base = WavePrefixSum(lane_sum);
@@ -204,7 +190,7 @@ func entry_distribute_rays(uint2 gtid : SV_GroupThreadID, uint2 gid : SV_GroupID
                 {
                     const uint i = lane * epl + e;
                     const uint d = gs_desired[i];
-                    const uint base_i  = d > 0u ? (1u + (gs_desired_specular[i] > 0u ? 1u : 0u)) : 0u; // 1 base ray per signal
+                    const uint base_i  = d > 0u ? 1u : 0u; // 1 base ray
                     const uint extra_i = d - base_i; // 0 for sky, desired-base for geo
                     lane_base_cnt += base_i;
                     lane_extra_d  += extra_i;
@@ -241,8 +227,7 @@ func entry_distribute_rays(uint2 gtid : SV_GroupThreadID, uint2 gid : SV_GroupID
                 {
                     const uint i = lane * epl + e;
                     const uint d = gs_desired[i];
-                    const uint d_spec = gs_desired_specular[i];
-                    const uint base_i  = d > 0u ? (1u + (d_spec > 0u ? 1u : 0u)) : 0u;
+                    const uint base_i  = d > 0u ? 1u : 0u;
                     const uint extra_i = d - base_i;
 
                     // BASE: ordered-dither threshold on the pixel's Bayer rank -> spatially even (checkerboard
@@ -250,7 +235,7 @@ func entry_distribute_rays(uint2 gtid : SV_GroupThreadID, uint2 gid : SV_GroupID
                     const uint2 px = tile_slot_to_pixel(i);
                     const float bayer = float(bayer_8x8(px.x, px.y)) * (1.0f / 64.0f);
                     const bool base_won = base_i > 0u && frac(bayer + base_dither_rot) < base_frac;
-                    const uint base_alloc = base_won ? base_i : 0u; // the pixel's base rays come as one unit
+                    const uint base_alloc = base_won ? base_i : 0u;
 
                     // EXTRA: linear extra-demand priority, cap at extra_i so a lone fresh disocclusion can't be
                     // over-allocated. Any extra budget above a pixel's cap is left unspent.
@@ -263,11 +248,6 @@ func entry_distribute_rays(uint2 gtid : SV_GroupThreadID, uint2 gid : SV_GroupID
 
                     const uint actual_i = base_alloc + extra_alloc;
                     gs_actual[i] = actual_i;
-                    // Split: base = 1 ray per signal, extras by each signal's own deficit.
-                    RtgiRayDemand pixel_demand = { d - d_spec, d_spec };
-                    uint extra_diffuse, extra_specular;
-                    rtgi_split_extra_rays(extra_alloc, pixel_demand, extra_diffuse, extra_specular);
-                    gs_actual_specular[i] = (base_won && d_spec > 0u ? 1u : 0u) + extra_specular;
                     lane_actual += actual_i;
                 }
                 const uint lane_actual_base = WavePrefixSum(lane_actual);
@@ -309,23 +289,17 @@ func entry_distribute_rays(uint2 gtid : SV_GroupThreadID, uint2 gid : SV_GroupID
     if (in_bounds)
     {
         // Write the ray-list offset and the per-pixel ray counts (the counts are the single source of truth,
-        // consumed by the trace, blend, pre-filter and temporal passes). Entries: diffuse first, then specular.
-        const uint my_count_specular = min(gs_actual_specular[slot], my_count);
-        const uint diffuse_count  = min(my_count - my_count_specular, clamped_count);
-        const uint specular_count = clamped_count - diffuse_count;
+        // consumed by the trace, blend, pre-filter and temporal passes).
         {
-            // Statistics: rays actually put into the ray list, per signal.
-            const uint wave_diffuse = WaveActiveSum(diffuse_count);
-            const uint wave_specular = WaveActiveSum(specular_count);
+            // Statistics: rays actually put into the ray list.
+            const uint wave_shot = WaveActiveSum(clamped_count);
             if (WaveIsFirstLane())
             {
-                InterlockedAdd(push.attach.ray_counters->shot_diffuse_rays, wave_diffuse);
-                InterlockedAdd(push.attach.ray_counters->shot_specular_rays, wave_specular);
+                InterlockedAdd(push.attach.ray_counters->shot_rays, wave_shot);
             }
         }
         push.attach.pixel_ray_alloc.get()[pixel_xy] = my_offset;
-        push.attach.ray_count_image.get()[pixel_xy] = diffuse_count;
-        push.attach.specular_ray_count_image.get()[pixel_xy] = specular_count;
+        push.attach.ray_count_image.get()[pixel_xy] = clamped_count;
 
         // Write one ray list entry per allocated ray for this pixel.
         const uint packed_xy = pixel_xy.x | (pixel_xy.y << 16u);
@@ -341,31 +315,14 @@ func entry_distribute_rays(uint2 gtid : SV_GroupThreadID, uint2 gid : SV_GroupID
         // Per-tile: total rays for this 8x8 tile, normalized by the tile's max capacity.
         const float max_tile_rays = float(TILE_THREADS * RTGI_RAY_LIST_CAPACITY_MUL);
         // Per-pixel views: normalized by the per-pixel request cap (full heat = a pixel got max_rays_per_pixel rays).
-        const float inv_max_pixel_rays = rcp(float(max(rtgi_settings.max_rays_per_pixel, rtgi_settings.specular_enabled != 0 ? 2 : 1))); // same floor as rtgi_calc_ray_demand
-        if (debug_mode == DEBUG_DRAW_MODE_RTGI_DIFFUSE_RAYS_SHOT)
+        const float inv_max_pixel_rays = rcp(float(max(rtgi_settings.max_rays_per_pixel, 1))); // same floor as rtgi_calc_ray_demand
+        if (debug_mode == DEBUG_DRAW_MODE_RTGI_RAYS_SHOT)
         {
-            write_debug_image(dbg, push.attach.globals.settings.debug_visualization_tile, pixel_xy, float4(Heatmap(float(diffuse_count) * inv_max_pixel_rays), debug_alpha), 2);
-        }
-        else if (debug_mode == DEBUG_DRAW_MODE_RTGI_TOTAL_RAYS_SHOT)
-        {
-            // All rays (diffuse + specular).
             write_debug_image(dbg, push.attach.globals.settings.debug_visualization_tile, pixel_xy, float4(Heatmap(float(clamped_count) * inv_max_pixel_rays), debug_alpha), 2);
         }
-        else if (debug_mode == DEBUG_DRAW_MODE_RTGI_SPECULAR_RAYS_SHOT)
+        else if (debug_mode == DEBUG_DRAW_MODE_RTGI_RAYS_PER_TILE)
         {
-            write_debug_image(dbg, push.attach.globals.settings.debug_visualization_tile, pixel_xy, float4(Heatmap(float(specular_count) * inv_max_pixel_rays), debug_alpha), 2);
-        }
-        else if (debug_mode == DEBUG_DRAW_MODE_RTGI_TOTAL_RAYS_PER_TILE || debug_mode == DEBUG_DRAW_MODE_RTGI_DIFFUSE_RAYS_PER_TILE || debug_mode == DEBUG_DRAW_MODE_RTGI_SPECULAR_RAYS_PER_TILE)
-        {
-            // Tile sums per signal from the groupshared allocation (debug only, so the serial loop is fine).
-            uint tile_specular = 0u;
-            for (uint t = 0u; t < TILE_THREADS; ++t)
-            {
-                tile_specular += min(gs_actual_specular[t], gs_actual[t]);
-            }
-            const uint tile_rays = debug_mode == DEBUG_DRAW_MODE_RTGI_TOTAL_RAYS_PER_TILE ? gs_tile_total
-                : debug_mode == DEBUG_DRAW_MODE_RTGI_SPECULAR_RAYS_PER_TILE ? tile_specular
-                : gs_tile_total - min(tile_specular, gs_tile_total);
+            const uint tile_rays = gs_tile_total;
             // The overlay below is drawn directly into a fixed screen rect (two 64x64 patches at y in
             // [64,128)). write_debug_image floods the whole per-tile heatmap into one screen quadrant, which
             // would clobber that rect whenever debug_visualization_tile targets the top-left quadrant. So

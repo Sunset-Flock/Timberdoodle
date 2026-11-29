@@ -14,9 +14,8 @@
 
 #include "rtgi_shared.hlsl"
 #include "rtgi_guided_sampling.hlsl"
-#include "rtgi_specular_sampling.hlsl"
 
-// RTGI ray generation + tracing, diffuse and specular rays. Three ray tracing pipelines (see rtgi.hpp):
+// RTGI ray generation + tracing (diffuse rays). Three ray tracing pipelines (see rtgi.hpp):
 //   "Trace RTGI" (rtgi_trace_compile_info): ray_gen (classic per-pixel trace) + any_hit here, the closest hit / miss
 //     shaders that shade the rays live in rtgi_shade.hlsl.
 //   "Trace RTGI Pioneer" (rtgi_trace_pioneer_compile_info): ray_gen_pioneer + any_hit here, coarse-only closest hit
@@ -38,13 +37,6 @@ func rtgi_pixel_seed(uint2 pixel_xy, uint extra) -> uint
     let push = rtgi_trace_push;
     const uint frame_seed = push.attach.globals.rtgi_settings.animate_noise ? uint(push.attach.globals.trunk_flt_frame_index) * RTGI_SEED_FRAME : 0u;
     return frame_seed + extra + pixel_xy.x * RTGI_SEED_X + pixel_xy.y * RTGI_SEED_Y;
-}
-
-// Specular rays use their own RNG stream so they never correlate with the pixel's diffuse rays.
-func rtgi_specular_seed(uint pixel_seed, uint sample_index)
-{
-    rand_seed(pixel_seed ^ 0x68E31DA4u);
-    [loop] for (uint skip = 0u; skip < sample_index * 4u; ++skip) { rand(); }
 }
 
 #define GOLDEN_RATIO 1.6181
@@ -125,39 +117,6 @@ func rtgi_stbn_frame(uint ray_index_in_signal) -> int
     return (push.attach.globals.rtgi_settings.animate_noise ? int(push.attach.globals.trunk_flt_frame_index) : 0) + int(ray_index_in_signal);
 }
 
-// Builds ONE specular ray for a half-res pixel. Uses the caller's rand() state (seed it before calling).
-// weight = sampling weight of the ray (0 = sample rejected, do not trace).
-func rtgi_specular_ray_desc(uint2 pixel_xy, RtgiTracePixel pixel, float3 primary_ray, float4 guide_sh_y, out float weight) -> RayDesc
-{
-    let push = rtgi_trace_push;
-    let rtgi_settings = push.attach.globals.rtgi_settings;
-
-    const float3 view_dir = -primary_ray;
-    const uint normal_roughness = push.attach.view_cam_half_res_normal_roughness.get()[pixel_xy];
-    const float3 detail_normal = unpack_normal_roughness_normal(normal_roughness);
-    const float3 shading_normal = rtgi_specular_shading_normal(detail_normal, view_dir);
-    const float roughness = unpack_normal_roughness_roughness(normal_roughness);
-
-    weight = 1.0f;
-    const bool guide_valid = rtgi_settings.pioneer_guiding_enabled != 0 && rtgi_guide_is_valid(guide_sh_y);
-    const float3 dir = rtgi_sample_specular_dir(
-        shading_normal, pixel.face_normal, view_dir, roughness,
-        guide_sh_y, guide_valid, rtgi_settings.specular_guide_concentration,
-        rtgi_settings.specular_guide_mix, weight);
-
-    RayDesc ray = {};
-    // The half-res position is reconstructed from ONE representative sub-pixel's depth at the half-res pixel
-    // center, so it can sit off the true surface. Pull back along the view ray (covers the error at steep views)
-    // AND lift along the face normal by one pixel width: at grazing views the view-ray pullback lifts the origin
-    // by only ws_px_size * NoV, so near-tangent reflection rays would start on / below the surface and hit it
-    // (black grazing reflections).
-    ray.Origin    = rt_calc_ray_start(pixel.world_pos, pixel.face_normal, primary_ray) - primary_ray * pixel.ws_px_size + pixel.face_normal * pixel.ws_px_size;
-    ray.Direction = dir;
-    ray.TMin      = pixel.ws_px_size * 0.5f;
-    ray.TMax      = RTGI_RAY_T_MAX;
-    return ray;
-}
-
 // Alpha test of the any hit shaders of both pipelines.
 func rtgi_any_hit_is_alpha_hit(float2 barycentrics) -> bool
 {
@@ -226,7 +185,7 @@ func rtgi_guide_fetch_pixel_hash(uint2 pixel_xy) -> uint
     return (word >> 22u) ^ word;
 }
 
-// ray_key: the ray's index within the pixel; diffuse and specular rays each walk the sequence from tap 0.
+// ray_key: the ray's index within the pixel.
 // half_res_depth: the pixel's linear depth (world_pos was reconstructed from it).
 func rtgi_fetch_ray_guide(uint2 pixel_xy, float3 world_pos, float half_res_depth, float3 face_normal, float ws_px_size, uint ray_key) -> float4
 {
@@ -338,31 +297,23 @@ void ray_gen()
         push.attach.globals.readback.rtgi_ray_budget = total_geo + (push.attach.globals.settings.render_target_size.x * push.attach.globals.settings.render_target_size.y) / 4;
     }
 
-    // --- This pixel's ray counts (0 for sky): diffuse + specular from one budget ---
+    // --- This pixel's ray count (0 for sky) ---
     uint samples = 0u;
-    uint specular_samples = 0u;
     if (pixel.depth > 0.0f)
     {
-        const uint total_extra_ray_demands = push.attach.ray_counters->total_extra_rays;
-        const uint max_extra_rays = (push.attach.globals.settings.render_target_size.x * push.attach.globals.settings.render_target_size.y) / 4;
-        const float relative_allowed_rays = min(1.0f, float(max_extra_rays) / (float(total_extra_ray_demands) + 0.0001f));
-        const float reproj_sample_count = rtgi_unpack_normal_count(push.attach.rtgi_sample_count.get()[dtid.xy]);
-        const float4 impact_factors = push.attach.ray_impact.get()[dtid.xy];
-        const RtgiRayImpact impact = { rtgi_unpack_ray_impact_factor(impact_factors.x), rtgi_unpack_ray_impact_factor(impact_factors.y), rtgi_unpack_ray_impact_factor(impact_factors.z) };
-        const RtgiRayDemand demand = rtgi_calc_ray_demand(reproj_sample_count, push.attach.specular_sample_count.get()[dtid.xy], impact, rtgi_settings);
-        const uint base = rtgi_ray_demand_base(demand);
-        const uint allowed_extra_samples = uint(float(demand.diffuse + demand.specular - base) * relative_allowed_rays);
         if (rtgi_settings.use_ray_redistribution)
         {
-            uint extra_diffuse, extra_specular;
-            rtgi_split_extra_rays(allowed_extra_samples, demand, extra_diffuse, extra_specular);
-            specular_samples = (demand.specular > 0u ? 1u : 0u) + extra_specular;
-            samples = 1u + extra_diffuse + specular_samples;
+            const uint total_extra_ray_demands = push.attach.ray_counters->total_extra_rays;
+            const uint max_extra_rays = (push.attach.globals.settings.render_target_size.x * push.attach.globals.settings.render_target_size.y) / 4;
+            const float relative_allowed_rays = min(1.0f, float(max_extra_rays) / (float(total_extra_ray_demands) + 0.0001f));
+            const float reproj_sample_count = rtgi_unpack_normal_count(push.attach.rtgi_sample_count.get()[dtid.xy]);
+            const uint demand = rtgi_calc_ray_demand(reproj_sample_count, rtgi_settings);
+            samples = 1u + uint(float(demand - 1u) * relative_allowed_rays);
         }
         else
         {
-            // Redistribution off: fixed rays per pixel, at least one per active signal (calc_fixed_ray_split).
-            calc_fixed_ray_split(rtgi_settings.ray_percentage, demand.specular > 0u, samples, specular_samples);
+            // Redistribution off: fixed rays per pixel.
+            samples = calc_fixed_rays_per_pixel(rtgi_settings.ray_percentage);
         }
     }
 
@@ -385,32 +336,24 @@ void ray_gen()
     if (my_offset >= ray_list_capacity)               write_count = 0u;
     else if (my_offset + samples > ray_list_capacity) write_count = ray_list_capacity - my_offset;
 
-    // Entries [0, diffuse_write_count) are diffuse, the rest specular.
-    const uint diffuse_write_count  = min(samples - specular_samples, write_count);
-    const uint specular_write_count = write_count - diffuse_write_count;
     {
-        // Statistics: rays actually traced, per signal.
-        const uint wave_diffuse = WaveActiveSum(diffuse_write_count);
-        const uint wave_specular = WaveActiveSum(specular_write_count);
+        // Statistics: rays actually traced.
+        const uint wave_shot = WaveActiveSum(write_count);
         if (WaveIsFirstLane())
         {
-            InterlockedAdd(push.attach.ray_counters->shot_diffuse_rays, wave_diffuse);
-            InterlockedAdd(push.attach.ray_counters->shot_specular_rays, wave_specular);
+            InterlockedAdd(push.attach.ray_counters->shot_rays, wave_shot);
         }
     }
 
     float  mean_ray_shortness = 0.0f;                     // mean ray shortness [0,1] over the rays; stored in .a
     float3 mean_perceptual_rgb = float3(0, 0, 0);          // geometric mean (mean log rgb) over the rays; stored in .rgb
-    float3 mean_specular_perceptual_rgb = float3(0, 0, 0);
-    float  mean_specular_hit = 0.0f;
-    var clk_after_diffuse = clk_start; // splits the pixel's clocks into its diffuse and specular rays (debug)
     if (write_count > 0u)
     {
         const uint pixel_seed = rtgi_pixel_seed(dtid, 0u);
         rand_seed(pixel_seed);
 
-        const float inv_samples = rcp(float(max(diffuse_write_count, 1u)));
-        for (uint i = 0u; i < diffuse_write_count; ++i)
+        const float inv_samples = rcp(float(max(write_count, 1u)));
+        for (uint i = 0u; i < write_count; ++i)
         {
             const float4 guide_sh_y = rtgi_fetch_ray_guide_if_used(dtid, pixel, i, i);
             if (i == 0u) { rtgi_guide_direction_debug_draw(dtid, guide_sh_y); }
@@ -429,44 +372,19 @@ void ray_gen()
             mean_ray_shortness  += calc_ray_shortness(payload.t, pixel.ws_px_size, rtgi_settings.max_visibility_pixel_range) * inv_samples;
         }
 
-        clk_after_diffuse = clockARB();
-
-        // Specular rays (own RNG stream) in the slots after the diffuse ones.
-        const float inv_specular_samples = rcp(float(max(specular_write_count, 1u)));
-        for (uint i = 0u; i < specular_write_count; ++i)
-        {
-            rtgi_specular_seed(pixel_seed, i);
-            const float4 guide_sh_y = rtgi_fetch_ray_guide_if_used(dtid, pixel, i, i);
-            float weight;
-            const RayDesc ray = rtgi_specular_ray_desc(dtid, pixel, primary_ray, guide_sh_y, weight);
-            RtgiRayResult result = RtgiRayResult(float3(0, 0, 0), 0.0f, compress_normal_octahedral_32(ray.Direction));
-            if (weight > 0.0f)
-            {
-                RtgiRayPayload payload = {};
-                payload.specular = true;
-                rtgi_trace_and_shade(ray, payload);
-                result.radiance = payload.color * weight * RTGI_RADIANCE_SCALE;
-                result.t = min(payload.t, RTGI_SPECULAR_MAX_HIT_DISTANCE);
-            }
-            push.attach.ray_result[my_offset + diffuse_write_count + i] = result;
-            mean_specular_perceptual_rgb += linear_to_perceptual_rgb(result.radiance, push.attach.globals.inv_exposure) * inv_specular_samples;
-            mean_specular_hit += result.t * inv_specular_samples;
-        }
     }
 
     // Same outputs the distribute + blend passes produce: per-pixel ray-list offset, ray counts, and the log-rgb /
     // shortness the pre-filter reads.
     push.attach.pixel_ray_alloc.get()[dtid.xy] = my_offset;
-    push.attach.ray_count_image.get()[dtid.xy] = diffuse_write_count;
-    push.attach.specular_ray_count_image.get()[dtid.xy] = specular_write_count;
+    push.attach.ray_count_image.get()[dtid.xy] = write_count;
     push.attach.perceptual_rgb_shortness.get()[dtid.xy] = float4(mean_perceptual_rgb, mean_ray_shortness);
-    push.attach.specular_perceptual_rgb_hit.get()[dtid.xy] = float4(mean_specular_perceptual_rgb, mean_specular_hit);
 
     let trace_debug_mode = push.attach.globals.settings.debug_draw_mode;
-    if (trace_debug_mode == DEBUG_DRAW_MODE_RTGI_DIFFUSE_TRACE_CLOCKS || trace_debug_mode == DEBUG_DRAW_MODE_RTGI_SPECULAR_TRACE_CLOCKS)
+    if (trace_debug_mode == DEBUG_DRAW_MODE_RTGI_TRACE_CLOCKS)
     {
         let clk_end = clockARB();
-        const uint clocks = trace_debug_mode == DEBUG_DRAW_MODE_RTGI_DIFFUSE_TRACE_CLOCKS ? uint(clk_after_diffuse - clk_start) : uint(clk_end - clk_after_diffuse);
+        const uint clocks = uint(clk_end - clk_start);
         write_debug_image(push.attach.debug_image.get(), push.attach.globals.settings.debug_visualization_tile, dtid, float4(Heatmap(clocks * 0.0001f * push.attach.globals.settings.debug_visualization_scale), 1.0f + push.attach.globals.settings.debug_visualization_blend), 2);
     }
 }
@@ -517,7 +435,7 @@ void ray_gen_pioneer()
 
     // Unguided sampling -- pioneer rays ARE the raw signal being gathered, so they must not guide off anything
     // themselves. RTGI_GUIDE_PIONEER_UNIFORM_HEMISPHERE (default 1): uniform over the hemisphere, so the search for
-    // bright spots covers grazing directions as densely as the pole (they also feed the rough specular guide mix);
+    // bright spots covers grazing directions as densely as the pole;
     // 0 = cosine-weighted (density matches diffuse importance). The guide resample weights candidates by brightness
     // only (no sampling pdf), so either distribution plugs in unchanged.
     rand_seed(rtgi_pixel_seed(pixel_xy, 0u));
@@ -572,11 +490,9 @@ void any_hit(inout RtgiRayPayload payload, in BuiltInTriangleIntersectionAttribu
 struct RtgiListRay
 {
     RayDesc ray;
-    float weight;       // sampling correction (guided diffuse / specular MIS); 1 = none
+    float weight;       // sampling correction of a guided direction; 1 = none
     uint packed_dir;    // octahedral ray direction (ray-list result)
-    bool specular;
     bool sky;           // the pixel has no geometry: nothing to trace, result is zero
-    float roughness;    // specular rays: GGX roughness of the sampled lobe
 };
 
 // Builds ray-list entry ray_index: pixel, RNG slot, guide fetch, direction and origin.
@@ -599,11 +515,7 @@ func rtgi_setup_list_ray(uint ray_index) -> RtgiListRay
 
     // ORDER MATTERS for register pressure (the split trace's footprint): the guide fetch loop runs FIRST, everything
     // only needed after it (primary ray, seeds, tbn) is computed after it instead of being kept live through it.
-    // A pixel's entries are [diffuse 0..n_d) then [specular 0..n_s); the diffuse count says which this one is.
-    const uint diffuse_ray_count = push.attach.ray_count_image.get()[pixel_xy];
-    ret.specular = sample_index >= diffuse_ray_count;
-    const uint ray_index_in_signal = ret.specular ? sample_index - diffuse_ray_count : sample_index;
-    const float4 guide_sh_y = rtgi_fetch_ray_guide_if_used(pixel_xy, pixel, ray_index_in_signal, sample_index);
+    const float4 guide_sh_y = rtgi_fetch_ray_guide_if_used(pixel_xy, pixel, sample_index, sample_index);
 
     const float3 primary_ray = normalize(pixel.world_pos - push.attach.globals.view_camera.position);
     // Fold the reprojected history length into the seed. frame_index alone can alias across frames, so a pixel that
@@ -617,19 +529,10 @@ func rtgi_setup_list_ray(uint ray_index) -> RtgiListRay
     // Seed ONCE per pixel+frame (NOT per ray) and advance the sequence to this ray's slot: re-seeding per ray with
     // base + sample_index * prime does NOT decorrelate (a single PCG step barely mixes nearby seeds), which made a
     // pixel's N rays near-duplicates. Mirrors how the classic per-pixel trace draws sequentially across its rays.
-    if (ret.specular)
-    {
-        rtgi_specular_seed(pixel_seed, ray_index_in_signal);
-        ret.ray = rtgi_specular_ray_desc(pixel_xy, pixel, primary_ray, guide_sh_y, ret.weight);
-        ret.roughness = unpack_normal_roughness_roughness(push.attach.view_cam_half_res_normal_roughness.get()[pixel_xy]);
-        ret.packed_dir = compress_normal_octahedral_32(ret.ray.Direction);
-        return ret;
-    }
-
     rand_seed(pixel_seed);
     [loop] for (uint skip = 0u; skip < sample_index * 2u; ++skip) { rand(); }
     if (sample_index == 0u) { rtgi_guide_direction_debug_draw(pixel_xy, guide_sh_y); }
-    const float3 sample_dir = rtgi_sample_diffuse_dir(pixel.face_normal, pixel_xy * 2u, rtgi_stbn_frame(sample_index), guide_sh_y, rtgi_ray_uses_guide(ray_index_in_signal), ret.weight);
+    const float3 sample_dir = rtgi_sample_diffuse_dir(pixel.face_normal, pixel_xy * 2u, rtgi_stbn_frame(sample_index), guide_sh_y, rtgi_ray_uses_guide(sample_index), ret.weight);
     ret.ray = rtgi_diffuse_ray_desc(pixel, primary_ray, sample_dir, RTGI_RAY_T_MAX);
     ret.packed_dir = compress_normal_octahedral_32(sample_dir);
     return ret;
@@ -637,38 +540,11 @@ func rtgi_setup_list_ray(uint ray_index) -> RtgiListRay
 
 struct RtgiSplitPayload
 {
-    float t;              // in: miss t (stored as-is on a miss), out: hit t clamped to the in value
+    float t;              // in: miss t (stored as-is on a miss), out: hit t
     uint instance_id;     // RTGI_RAY_HIT_MISS = miss (pre-set by the raygen, overwritten on hit)
     uint primitive_index;
     float2 barycentrics;
-    // in: RTGI_SPLIT_DIFFUSE_RAY for diffuse rays, else the specular cone width per hit distance (2 * lobe tan,
-    // 0 = always sharp). out (hits only): 1 = sharp, 0 = coarse.
-    float sharp;
 };
-#define RTGI_SPLIT_DIFFUSE_RAY -1.0f
-
-
-// Sharp hits get full material + light shading, coarse hits only the PGI radiance. Matches the full shading
-// pipeline's closest hit: specular rays need sharp hits (mirror reflections), diffuse rays take the PGI radiance cache
-// shortcut. With split_coarse_wide_specular, a specular hit whose GGX cone is already as wide at the hit as the PGI
-// probe grid there (the spatial resolution PGI radiance is projected at) is shaded coarse too: full shading would
-// resolve detail the lobe blurs away anyway. Called by the closest hit (ray origin / direction / t are free there
-// instead of being kept live across TraceRay in the raygen).
-func rtgi_split_hit_is_sharp(float cone_per_t, float3 hit_position, float t) -> bool
-{
-    if (cone_per_t == RTGI_SPLIT_DIFFUSE_RAY) { return false; }
-    if (cone_per_t <= 0.0f) { return true; }
-    let push = rtgi_trace_push;
-    const float footprint_probes = push.attach.globals.rtgi_settings.specular_coarse_footprint;
-    // By POINTER: the cascade lookup below indexes dynamically. On a local copy of PGISettings that pulls all
-    // PGI_MAX_CASCADES cascades into registers (measured 255 + spills); through the pointer it is one load.
-    PGISettings* pgi = &push.attach.globals.pgi_settings;
-    const float cascade = ceil(pgi_select_cascade_smooth_spherical(*pgi, hit_position - push.attach.globals.view_camera.position));
-    if (cascade >= float(pgi->cascade_count)) { return true; } // outside PGI: coarse shading would be black
-    const float3 spacing = pgi->cascades[uint(cascade)].probe_spacing;
-    const float probe_spacing = max(spacing.x, max(spacing.y, spacing.z));
-    return cone_per_t * t < probe_spacing * footprint_probes;
-}
 
 // Appends this ray to its shade list (RTGI_SHADE_*, see RtgiShadeCounters). Per-thread atomics on purpose: a
 // wave-coalesced append (first lane atomic + WaveReadLaneFirst broadcast) is NOT safe after TraceRay, ray tracing
@@ -720,38 +596,14 @@ void ray_gen_split()
         push.attach.ray_result[ray_index] = RtgiRayResult(float3(0.0f, 0.0f, 0.0f), 0.0f, 0u);
         return;
     }
-    if (list_ray.specular && list_ray.weight <= 0.0f)
-    {
-        push.attach.ray_result[ray_index] = RtgiRayResult(float3(0, 0, 0), 0.0f, list_ray.packed_dir);
-        return;
-    }
-
     // Written now so weight / direction are not live across the trace; .t is filled in after it. The shade pass
     // replaces .radiance with the shaded value times this weight.
     push.attach.ray_result[ray_index] = RtgiRayResult(float3(list_ray.weight, 0.0f, 0.0f), 0.0f, list_ray.packed_dir);
 
     RtgiSplitPayload payload = {};
-    // A miss leaves the payload untouched: same t as the shading pipelines' miss shader (specular clamped like there).
-    payload.t = list_ray.specular ? RTGI_SPECULAR_MAX_HIT_DISTANCE : RTGI_RAY_MISS_T;
+    // A miss leaves the payload untouched: same t as the shading pipelines' miss shader.
+    payload.t = RTGI_RAY_MISS_T;
     payload.instance_id = RTGI_RAY_HIT_MISS;
-    // payload.sharp is the hit shading class input of rtgi_split_hit_is_sharp: 0 = fine, RTGI_SPLIT_DIFFUSE_RAY = coarse, > 0 = fine unless the cone is wide.
-    const RtgiSettings hit_settings = push.attach.globals.rtgi_settings;
-    if (!list_ray.specular)
-    {
-        payload.sharp = hit_settings.diffuse_hit_shading == RTGI_HIT_SHADING_DIFFUSE_FINE ? 0.0f : RTGI_SPLIT_DIFFUSE_RAY;
-    }
-    else if (hit_settings.specular_hit_shading == RTGI_HIT_SHADING_SPECULAR_COARSE)
-    {
-        payload.sharp = RTGI_SPLIT_DIFFUSE_RAY;
-    }
-    else if (hit_settings.specular_hit_shading == RTGI_HIT_SHADING_SPECULAR_WIDE_COARSE && push.attach.globals.pgi_settings.enabled)
-    {
-        payload.sharp = 2.0f * rtgi_specular_lobe_tan(list_ray.roughness);
-    }
-    else
-    {
-        payload.sharp = 0.0f;
-    }
     TraceRay(RaytracingAccelerationStructure::get(push.attach.tlas), 0, ~0, 0, 0, 0, list_ray.ray, payload);
 
     push.attach.ray_result[ray_index].t = payload.t;
@@ -760,15 +612,14 @@ void ray_gen_split()
     {
         push.attach.ray_hits[ray_index] = RtgiRayHit(payload.instance_id, payload.primitive_index, payload.barycentrics);
     }
-    rtgi_split_append_shade(ray_index, miss ? RTGI_SHADE_MISS : (payload.sharp > 0.5f ? RTGI_SHADE_SHARP : RTGI_SHADE_COARSE));
+    const bool sharp = push.attach.globals.rtgi_settings.diffuse_hit_shading == RTGI_HIT_SHADING_DIFFUSE_FINE;
+    rtgi_split_append_shade(ray_index, miss ? RTGI_SHADE_MISS : (sharp ? RTGI_SHADE_SHARP : RTGI_SHADE_COARSE));
 }
 
 [shader("closesthit")]
 void closest_hit_split(inout RtgiSplitPayload payload, in BuiltInTriangleIntersectionAttributes attr)
 {
-    const float t = RayTCurrent();
-    payload.sharp = rtgi_split_hit_is_sharp(payload.sharp, WorldRayOrigin() + WorldRayDirection() * t, t) ? 1.0f : 0.0f;
-    payload.t = min(t, payload.t);
+    payload.t = RayTCurrent();
     payload.instance_id = InstanceID();
     payload.primitive_index = PrimitiveIndex();
     payload.barycentrics = attr.barycentrics;

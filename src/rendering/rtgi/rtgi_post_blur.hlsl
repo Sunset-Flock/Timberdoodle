@@ -34,7 +34,6 @@
 //   - Port from the pre-blur: firefly energy compensation (weight on iteration 0), AO radius guide, ray count tap weights.
 //   - The temporal accumulate assumes a 1 sample input. After a wide pass the input variance is much lower, it may blend too conservatively (lag):
 //     it needs the effective sample count of the input.
-//   - Specular stays on the pre-blur path (a wide spatial blur on glossy history is wrong).
 //   - The FINE a-trous passes stay AFTER the temporal accumulate on purpose: a spatial pass after the temporal hides disocclusion streaking
 //     (slight brightness / tint differences between the fresh and the reprojected pixels). Only the widest passes move before it.
 //   - TRIED and REMOVED: a setting ("Atrous Passes Before Temporal") that ran the widest N passes before the temporal accumulate. Result: the pre temporal result was not
@@ -48,51 +47,6 @@
 //     Idea instead: initialize disoccluded pixels from the converged neighbors' history (like the hash grid revive).
 //   - Plan (original): setting for the number of pre-temporal a-trous passes + pre-blur switchable off (A/B), reuse entry_atrous with the same head, keep step 4 and
 //     finer after the temporal and the merged finest step in the upscale pass.
-
-// Specular post blur state of one pixel. The specular channel rides along the diffuse tap loops: it reuses
-// their geometry weight and adds detail-normal + roughness similarity, with its own (lobe footprint) width.
-struct RtgiSpecularBlur
-{
-    float  roughness;
-    float3 normal;
-    float  width;   // in taps along the blur axis; < 1 == center only
-    float4 acc;
-    float  weight;
-};
-
-// ao_guide: the pixel's (temporal) AO guide. The shared post blur AO radius scaling + floor shrink the specular width
-// exactly like the diffuse one (General setting, both signals).
-func rtgi_specular_blur_begin(RtgiSettings settings, float4 center_spec, float roughness, float3 normal, float pixel_width_ws, float ao_guide) -> RtgiSpecularBlur
-{
-    RtgiSpecularBlur b;
-    b.roughness = roughness;
-    b.normal = normal;
-    const float ao_radius_scale = settings.post_blur_ao_guiding ? lerp(settings.post_blur_ao_guide_floor, 1.0f, ao_guide) : 1.0f;
-    b.width = settings.specular_enabled != 0
-        ? rtgi_specular_blur_radius_px(roughness, center_spec.a, pixel_width_ws, (float)settings.post_blur_max_width) * settings.specular_post_blur_scale * ao_radius_scale
-        : 0.0f;
-    b.acc = float4(0, 0, 0, 0);
-    b.weight = 0.0f;
-    return b;
-}
-
-func rtgi_specular_blur_tap(inout RtgiSpecularBlur b, float tap_distance, float geometric_weight, float3 sample_normal, float sample_roughness, float4 sample_spec)
-{
-    if (tap_distance > max(b.width, 0.0f)) { return; }
-    const float gauss = tap_distance == 0.0f ? 1.0f : calc_gaussian_weight(tap_distance / max(b.width, 1.0f));
-    const float w = geometric_weight * gauss *
-        rtgi_specular_normal_weight(b.normal, sample_normal, b.roughness) *
-        rtgi_specular_roughness_weight(b.roughness, sample_roughness);
-    b.acc += sample_spec * w;
-    b.weight += w;
-}
-
-func rtgi_specular_blur_end(RtgiSpecularBlur b, float4 center_spec) -> float4
-{
-    return b.weight > 1e-6f ? b.acc / b.weight : center_spec;
-}
-
-
 
 // groupshared float gs_depth_preload[PRELAOD_WIDTH][RTGI_POST_BLUR_X];
 // groupshared float4 gs_diffuse_preload[PRELAOD_WIDTH][RTGI_POST_BLUR_X];
@@ -152,13 +106,6 @@ func entry_atrous_post_blur(uint2 dtid : SV_DispatchThreadID)
     // Per pixel, per pass, per frame seed for the tap jitter.
     rand_seed(dtid.x * 9629u + dtid.y * 10069u + uint(push.step_size) * 1743216u + (rtgi_settings.animate_noise ? uint(push.attach.globals.trunk_flt_frame_index) * 257u : 0u));
 
-    // Specular joins an a-trous level only while the step still fits inside its lobe footprint.
-    const float4 pixel_spec = push.attach.rtgi_specular_before.get()[pixel_index];
-    RtgiSpecularBlur spec_blur = rtgi_specular_blur_begin(rtgi_settings, pixel_spec,
-        unpack_normal_roughness_roughness(push.attach.specular_normal_roughness.get()[pixel_index]),
-        unpack_normal_roughness_normal(push.attach.specular_normal_roughness.get()[pixel_index]),
-        pixel_width_ws, ao_guide);
-
     const bool sparse_taps = sparse_taps_enabled && push.step_size >= RTGI_ATROUS_SPARSE_TAPS_MIN_STEP;
     const int tap_count = sparse_taps ? 5 : 9;
 
@@ -215,15 +162,6 @@ func entry_atrous_post_blur(uint2 dtid : SV_DispatchThreadID)
             }
             const float normal_weight = calc_similar_normal_weight(pixel.normal_ws, sample.normal_ws);
 
-            const float spec_tap_distance = is_center ? 0.0f : (sparse_taps ? length(float2(tap_offset)) : float(push.step_size));
-            if (spec_tap_distance <= spec_blur.width)
-            {
-                rtgi_specular_blur_tap(spec_blur, spec_tap_distance, geometric_weight,
-                    unpack_normal_roughness_normal(push.attach.specular_normal_roughness.get()[sample_index]),
-                    unpack_normal_roughness_roughness(push.attach.specular_normal_roughness.get()[sample_index]),
-                    push.attach.rtgi_specular_before.get()[sample_index]);
-            }
-
             // Geometric guide scales down non-center tap contributions.
             const float geometric_factor = is_center ? 1.0f : effective_ao_guide_radius_scale;
             const float gauss_weight = tap_gauss * geometric_factor;
@@ -267,5 +205,4 @@ func entry_atrous_post_blur(uint2 dtid : SV_DispatchThreadID)
 
     push.attach.rtgi_diffuse_blurred.get()[pixel_index] = lerp(blurry_sh_y, pixel_sh_y, low_weight_fallback_blend);
     push.attach.rtgi_diffuse2_blurred.get()[pixel_index] = lerp(blurry_cocg, pixel_cocg, low_weight_fallback_blend);
-    push.attach.rtgi_specular_blurred.get()[pixel_index] = rtgi_specular_blur_end(spec_blur, pixel_spec);
 }

@@ -461,11 +461,6 @@ void Application::set_upward_gloss(f32 gloss)
     _renderer->render_context->render_data.rtgi_settings.specular_upward_gloss = gloss;
 }
 
-void Application::set_rtgi_specular_enabled(bool enabled)
-{
-    _renderer->render_context->render_data.rtgi_settings.specular_enabled = enabled ? 1 : 0;
-}
-
 void Application::set_rt_lab_coarse_anti_lag(i32 enabled)
 {
     _renderer->render_context->rt_lab.presets[RT_LAB_PRESET_CUSTOM].coarse_anti_lag_enabled = enabled;

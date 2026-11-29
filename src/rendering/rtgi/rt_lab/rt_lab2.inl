@@ -185,7 +185,7 @@ struct RtLab2DemandPush
 };
 
 // == Rays shot debug view ==
-// The old distribute pass draws DEBUG_DRAW_MODE_RTGI_DIFFUSE_RAYS_SHOT / _TOTAL_RAYS_SHOT normalized by max_rays_per_pixel, which RT Lab 2 keeps at 1
+// The old distribute pass draws DEBUG_DRAW_MODE_RTGI_RAYS_SHOT normalized by max_rays_per_pixel, which RT Lab 2 keeps at 1
 // for that pass (the cell driven extras are added by the demand pass): it would be white. This pass redraws the view after it, normalized by
 // RtLab2Settings::max_rays_per_pixel. Dispatched every frame, exits at once unless one of those debug modes is active.
 DAXA_DECL_COMPUTE_TASK_HEAD_BEGIN(RtLab2RaysDebugH)

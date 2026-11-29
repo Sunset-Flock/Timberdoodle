@@ -21,7 +21,7 @@
 //     count is not set by the full material + light shading of closest_hit (NVIDIA allocates the pipeline maximum).
 //   - the split trace / shade (repacked ray-list path): entry_shade_sharp / entry_shade_coarse / entry_shade_miss,
 //     compute passes over the shade lists the split trace (ray_gen_split, rtgi_trace.hlsl) recorded.
-// Sharp hits (specular rays) get full material + light shading, coarse hits (diffuse rays) only the PGI radiance
+// Sharp hits (diffuse_hit_shading FINE) get full material + light shading, coarse hits only the PGI radiance
 // cache with short range AO, misses the sky.
 
 [[vk::push_constant]] RtgiShadePush rtgi_shade_push;
@@ -241,7 +241,7 @@ void closest_hit(inout RtgiRayPayload payload, in BuiltInTriangleIntersectionAtt
 {
     let ctx = RTGI_SHADE_CONTEXT(rtgi_trace_push.attach);
     const RtgiSettings hit_settings = rtgi_trace_push.attach.globals.rtgi_settings;
-    const bool fine = payload.specular ? hit_settings.specular_hit_shading != RTGI_HIT_SHADING_SPECULAR_COARSE : hit_settings.diffuse_hit_shading == RTGI_HIT_SHADING_DIFFUSE_FINE;
+    const bool fine = hit_settings.diffuse_hit_shading == RTGI_HIT_SHADING_DIFFUSE_FINE;
     if (fine)
     {
         TriangleGeometry tri_geo;

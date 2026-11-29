@@ -5,24 +5,9 @@
 #include "shader_lib/transform.hlsl"
 #include "shader_lib/misc.hlsl"
 #include "shader_lib/debug.glsl"
-#include "shader_lib/brdf.hlsl"
 #include "rtgi_shared.hlsl"
 
 [[vk::push_constant]] RtgiPreBlurPush rtgi_pre_blur_push;
-
-// Spatial resampling (poor-man's ReSTIR) for the pre-blur.
-//   0 = original behaviour: geometry/normal/perceptual/ray-count weighted tap AVERAGE, with the firefly
-//       energy compensation applied as a per-tap weight multiply (firefly_factor_image).
-//   1 = weighted-reservoir spatial resample. The center pixel + Poisson taps become RIS candidates,
-//       importance = the (firefly-clamped) tap brightness (sh_y.w). One candidate is stochastically KEPT
-//       and written back weighted by mean_brightness / picked_brightness (the unbiased RIS contribution
-//       weight). Result: the output BRIGHTNESS collapses to the firefly-weighted neighbourhood mean --
-//       the SAME weighting as the old average, so the firefly energy compensation is preserved exactly --
-//       while the DIRECTION + CHROMA come from the single resampled tap instead of an averaged lobe.
-// NOTE: this reuses each tap's already-clamped SH value directly; it does NOT reconnect (re-aim each
-//       neighbour's hit from this pixel), which would need the ray list + hit distance -- neither is an
-//       attachment of this pass. Adding real reconnection is a follow-up head change, out of scope here.
-#define RTGI_PRE_BLUR_SPATIAL_RESTIR 1
 
 float2 rand_concentric_sample_disc_center_focus()
 {
@@ -78,7 +63,6 @@ func entry_adaptive_blur(uint2 dtid : SV_DispatchThreadID)
     {
         push.attach.rtgi_diffuse_blurred.get()[halfres_pixel_index]  = push.attach.rtgi_diffuse_before.get()[halfres_pixel_index];
         push.attach.rtgi_diffuse2_blurred.get()[halfres_pixel_index] = push.attach.rtgi_diffuse2_before.get()[halfres_pixel_index].rg;
-        push.attach.rtgi_specular_blurred.get()[halfres_pixel_index] = push.attach.rtgi_specular_before.get()[halfres_pixel_index];
         return;
     }
 
@@ -118,55 +102,10 @@ func entry_adaptive_blur(uint2 dtid : SV_DispatchThreadID)
     const bool ray_count_sample_weighting = rtgi_settings.pre_blur_ray_count_sample_weighting != 0;
     const float center_ray_count_weight = ray_count_sample_weighting ? max(1.0f, float(push.attach.ray_count_image.get()[dtid.xy])) : 1.0f;
 
-    const float RESTIR_IMPORTANCE_FLOOR = 1e-6f;
-#if RTGI_PRE_BLUR_SPATIAL_RESTIR
-    // Weighted-reservoir spatial resample. The held sample supplies the OUTPUT direction + chroma; the
-    // output brightness is the firefly-weighted neighbourhood mean (r_wsum / r_wnorm), which matches the
-    // old average's weighting exactly. Seed the reservoir with the center pixel as candidate 0 (self-reuse).
-    float4 r_held_sh   = push.attach.rtgi_diffuse_before.get()[dtid.xy];
-    uint2  r_held_index = dtid; // only the held tap's CoCg survives -> load it once after the loop, not per tap
-    float  r_held_importance = max(r_held_sh.w, RESTIR_IMPORTANCE_FLOOR);
-    const float center_ff   = firefly_energy_compensation_allowed ? push.attach.firefly_factor_image.get()[dtid.xy] : 1.0f;
-    const float center_conf = center_ray_count_weight; // geom == normal == perceptual == 1 for self
-    float r_wsum  = center_conf * center_ff * r_held_importance; // Sum of selection weights (conf * ff * importance)
-    float r_wnorm = center_conf * center_ff;                     // Sum of mean weights      (conf * ff)
-#else
     float valid_sample_count = 1.0f;
     float weight_accum = ( firefly_energy_compensation_allowed ? push.attach.firefly_factor_image.get()[dtid.xy] : 1.0f ) * valid_sample_count * center_ray_count_weight;
     float4 blurred_accum = push.attach.rtgi_diffuse_before.get()[dtid.xy] * weight_accum;
     float2 blurred_accum2 = push.attach.rtgi_diffuse2_before.get()[dtid.xy].rg * weight_accum;
-#endif
-
-    // === Specular: rides along the SAME taps ===
-    // No separate kernel: specular uses the diffuse tap points and only drops the ones outside its own radius,
-    // which follows the reflected lobe footprint (roughness x hit distance, so mirrors and contact reflections stay
-    // sharp). A narrow lobe therefore keeps only the inner taps (down to the center pixel alone), a wide one keeps
-    // all of them; the radius never reaches beyond the diffuse disc. Taps are weighted by geometry + detail-normal
-    // + roughness similarity, plus the shared General guides: the AO radius scaling (scales the specular radius
-    // too), ray count sample weighting (specular ray counts) and firefly energy compensation (iteration 0, the
-    // specular clamp's own energy factor in the WEIGHT, same reasoning as diffuse). The perceptual difference
-    // guide stays diffuse-only. Plain weighted average (no RIS): the specular signal is view dependent, so one
-    // tap's direction must not be reused for the whole kernel.
-    const float4 center_spec = push.attach.rtgi_specular_before.get()[dtid];
-    const uint center_normal_roughness = push.attach.specular_normal_roughness.get()[dtid];
-    const float spec_roughness = unpack_normal_roughness_roughness(center_normal_roughness);
-    const float3 spec_normal = unpack_normal_roughness_normal(center_normal_roughness);
-    const bool spec_blur_enabled = rtgi_settings.specular_enabled != 0 && rtgi_settings.specular_pre_blur_scale > 0.0f;
-    const float spec_radius = spec_blur_enabled
-        ? rtgi_specular_blur_radius_px(spec_roughness, center_spec.a, pixel_width_ws, (float)rtgi_settings.pre_blur_base_width) * rtgi_settings.specular_pre_blur_scale * ao_guide_radius_scale
-        : 0.0f;
-    const float center_spec_weight =
-        (firefly_energy_compensation_allowed ? push.attach.specular_firefly_factor_image.get()[dtid.xy] : 1.0f) *
-        (ray_count_sample_weighting ? max(1.0f, float(push.attach.specular_ray_count_image.get()[dtid.xy])) : 1.0f);
-    // BRDF weighting: drain = this pixel. Its lobe peak is the mirror direction; donors are judged against it.
-    const bool brdf_weighting = spec_blur_enabled && rtgi_settings.pre_blur_brdf_weighting != 0;
-    const float3 drain_view = normalize(camera.position - pixel.position_ws);
-    const float3 drain_peak_dir = reflect(-drain_view, spec_normal);
-    const float drain_peak_response = brdf_weighting
-        ? max(brdf_ggx_specular_nol(spec_normal, drain_view, drain_peak_dir, float3(1, 1, 1), spec_roughness).x, 1e-8f)
-        : 1.0f;
-    float  spec_weight_acc = center_spec_weight;
-    float4 spec_acc = center_spec * center_spec_weight;
 
     const uint poisson_offset = rtgi_settings.animate_noise ? (uint(push.attach.globals.trunk_flt_frame_index) & 7u) : 0u;
     for (uint s = 0; s < samples - 1; ++s)
@@ -216,29 +155,6 @@ func entry_adaptive_blur(uint2 dtid : SV_DispatchThreadID)
         }
         #endif
 
-#if RTGI_PRE_BLUR_SPATIAL_RESTIR
-        // === RIS spatial resample: stream this tap into the reservoir ===
-        // The selection/mean weights use the SAME product as the old average (conf * firefly_power), so the
-        // output brightness (the firefly-weighted mean) is bit-for-bit the old energy-compensated value. The
-        // reservoir only changes which single tap donates the output's direction + chroma.
-        const bool valid = !is_sky && !out_of_bounds;
-        const float conf = valid ? (geometric_weight * normal_weight * perceptual_difference_weight * sample_ray_count_weight) : 0.0f;
-        if (conf > 0.0f)
-        {
-            const float sample_importance = max(sample_sh_y.w, RESTIR_IMPORTANCE_FLOOR); // firefly-clamped brightness
-            const float mean_w = conf * firefly_power;                                   // firefly_power == ff at iter 0, else 1
-            const float sel_w  = mean_w * sample_importance;
-            r_wsum  += sel_w;
-            r_wnorm += mean_w;
-            // Weighted reservoir sampling: keep this candidate with probability sel_w / r_wsum.
-            if (rand() * r_wsum < sel_w)
-            {
-                r_held_sh = sample_sh_y;
-                r_held_index = sample_index;
-                r_held_importance = sample_importance;
-            }
-        }
-#else
         const float2 sample_cocg = push.attach.rtgi_diffuse2_before.get()[sample_index].rg;
         const float weight = out_of_bounds ? 0.0f : (geometric_weight * normal_weight * firefly_power * perceptual_difference_weight * sample_ray_count_weight);
         // Sky pixels contain garbage, prevent writing anything that involved them in calculations.
@@ -250,57 +166,11 @@ func entry_adaptive_blur(uint2 dtid : SV_DispatchThreadID)
             blurred_accum2 += weight * sample_cocg;
             valid_sample_count += geometric_weight > 0.0f;
         }
-#endif
-
-        // Specular: this tap counts only while it lies inside the specular radius (1 px soft edge, so a radius
-        // that changes over time fades taps in / out instead of popping).
-        const float tap_distance_px = length(disc_noise) * blur_radius;
-        // With BRDF weighting the lobe footprint radius no longer drops taps, the BRDF weight does that per tap.
-        const float spec_coverage = brdf_weighting ? 1.0f : saturate(spec_radius + 0.5f - tap_distance_px);
-        if (spec_coverage > 0.0f && !is_sky && !out_of_bounds)
-        {
-            const uint sample_normal_roughness = push.attach.specular_normal_roughness.get()[sample_index];
-            const float spec_firefly_power = firefly_energy_compensation_allowed ? push.attach.specular_firefly_factor_image.get()[sample_index] : 1.0f;
-            const float spec_ray_count_weight = ray_count_sample_weighting ? max(1.0f, float(push.attach.specular_ray_count_image.get()[sample_index])) : 1.0f;
-            const float4 sample_spec = push.attach.rtgi_specular_before.get()[sample_index];
-            float brdf_weight = 1.0f;
-            if (brdf_weighting)
-            {
-                // Donor hit point: its mirror direction (about its own detail normal) x its mean hit distance.
-                const float3 donor_normal = unpack_normal_roughness_normal(sample_normal_roughness);
-                const float3 donor_view = normalize(camera.position - sample.position_ws);
-                const float3 donor_dir = reflect(-donor_view, donor_normal);
-                const float3 hit_ws = sample.position_ws + donor_dir * min(sample_spec.a, RTGI_SPECULAR_MAX_HIT_DISTANCE);
-                // Reconnect to the drain and evaluate its lobe, relative to its peak.
-                const float3 reconnect_dir = normalize(hit_ws - pixel.position_ws);
-                const float response = brdf_ggx_specular_nol(spec_normal, drain_view, reconnect_dir, float3(1, 1, 1), spec_roughness).x;
-                brdf_weight = saturate(response * rcp(drain_peak_response));
-            }
-            const float w = spec_coverage * geometric_weight * spec_firefly_power * spec_ray_count_weight * brdf_weight *
-                rtgi_specular_normal_weight(spec_normal, unpack_normal_roughness_normal(sample_normal_roughness), spec_roughness) *
-                rtgi_specular_roughness_weight(spec_roughness, unpack_normal_roughness_roughness(sample_normal_roughness));
-            spec_acc += sample_spec * w;
-            spec_weight_acc += w;
-        }
     }
 
-#if RTGI_PRE_BLUR_SPATIAL_RESTIR
-    // Unbiased RIS contribution weight: W = mean_brightness / picked_brightness. The output luminance
-    // collapses to the firefly-weighted neighbourhood mean (bounded by it, hue preserved because Y and
-    // CoCg scale together), while the held sample's lobe direction + chroma survive.
-    const float restir_mean = r_wsum * rcp(max(r_wnorm, 1e-8f));
-    const float restir_W = restir_mean * rcp(max(r_held_importance, RESTIR_IMPORTANCE_FLOOR));
-    float4 blurry_sh_y = r_held_sh * restir_W;
-    float2 blurry_cocg = push.attach.rtgi_diffuse2_before.get()[r_held_index].rg * restir_W;
-#else
     float4 blurry_sh_y = blurred_accum * rcp(weight_accum + 0.00001f);
     float2 blurry_cocg = blurred_accum2 * rcp(weight_accum + 0.00001f);
-#endif
 
     push.attach.rtgi_diffuse_blurred.get()[halfres_pixel_index] = blurry_sh_y;
     push.attach.rtgi_diffuse2_blurred.get()[halfres_pixel_index] = blurry_cocg;
-
-    // === Specular: finish (taps were gathered in the shared loop above) ===
-    const float4 blurred_spec = spec_acc * rcp(spec_weight_acc);
-    push.attach.rtgi_specular_blurred.get()[halfres_pixel_index] = blurred_spec;
 }

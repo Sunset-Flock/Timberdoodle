@@ -675,7 +675,7 @@ func entry_rt_lab2_rays_debug(uint2 dtid : SV_DispatchThreadID)
         return;
     }
     const int debug_mode = push.attach.globals.settings.debug_draw_mode;
-    if (debug_mode != DEBUG_DRAW_MODE_RTGI_DIFFUSE_RAYS_SHOT && debug_mode != DEBUG_DRAW_MODE_RTGI_TOTAL_RAYS_SHOT)
+    if (debug_mode != DEBUG_DRAW_MODE_RTGI_RAYS_SHOT)
     {
         return;
     }

@@ -87,31 +87,17 @@ namespace
         "PGI_IRRADIANCE",
         "PGI_RADIANCE",
         "RTGI_DEBUG_PRIMARY_TRACE",
-        "RTGI_DIFFUSE_TRACE_CLOCKS",
-        "RTGI_SPECULAR_TRACE_CLOCKS",
-        "RTGI_TOTAL_RAYS_SHOT",
-        "RTGI_DIFFUSE_RAYS_SHOT",
-        "RTGI_SPECULAR_RAYS_SHOT",
-        "RTGI_TOTAL_RAYS_PER_TILE",
-        "RTGI_DIFFUSE_RAYS_PER_TILE",
-        "RTGI_SPECULAR_RAYS_PER_TILE",
-        "RTGI_RAY_SHARE",
-        "RTGI_RAY_MATERIAL",
+        "RTGI_TRACE_CLOCKS",
+        "RTGI_RAYS_SHOT",
+        "RTGI_RAYS_PER_TILE",
         "RTGI_GUIDE_DIRECTION",
         "RTGI_GUIDE_LOW_RES_DIRECTION",
         "RTGI_DIFFUSE_AO_GUIDE",
-        "RTGI_SPECULAR_HIT_DISTANCE",
         "RTGI_DIFFUSE_PERCEPTUAL_MEAN",
-        "RTGI_SPECULAR_PERCEPTUAL_MEAN",
         "RTGI_DIFFUSE_AO_GUIDE_TEMPORAL",
-        "RTGI_SPECULAR_HIT_DISTANCE_TEMPORAL",
         "RTGI_DIFFUSE_PERCEPTUAL_MEAN_TEMPORAL",
-        "RTGI_SPECULAR_PERCEPTUAL_MEAN_TEMPORAL",
         "RTGI_DIFFUSE_SAMPLE_COUNT",
-        "RTGI_SPECULAR_SAMPLE_COUNT",
         "RTGI_DIFFUSE_TEMPORAL_REACTIVITY",
-        "RTGI_SPECULAR_TEMPORAL_REACTIVITY",
-        "RTGI_SPECULAR_VIRTUAL_AMOUNT",
         "RTGI_HASH_GRID_CELLS",
         "RTGI_HASH_GRID_RADIANCE",
         "RTGI_HASH_GRID_SAMPLE_COUNT",
@@ -1568,31 +1554,17 @@ void UIEngine::ui_renderer_settings(RenderContext & render_context, ApplicationS
             {
                 debug_mode_sub_selector("rtgi debug visualization", &rtgi_debug_visualization, {
                     DEBUG_DRAW_MODE_RTGI_DEBUG_PRIMARY_TRACE,
-                    DEBUG_DRAW_MODE_RTGI_DIFFUSE_TRACE_CLOCKS,
-                    DEBUG_DRAW_MODE_RTGI_SPECULAR_TRACE_CLOCKS,
-                    DEBUG_DRAW_MODE_RTGI_TOTAL_RAYS_SHOT,
-                    DEBUG_DRAW_MODE_RTGI_DIFFUSE_RAYS_SHOT,
-                    DEBUG_DRAW_MODE_RTGI_SPECULAR_RAYS_SHOT,
-                    DEBUG_DRAW_MODE_RTGI_TOTAL_RAYS_PER_TILE,
-                    DEBUG_DRAW_MODE_RTGI_DIFFUSE_RAYS_PER_TILE,
-                    DEBUG_DRAW_MODE_RTGI_SPECULAR_RAYS_PER_TILE,
-                    DEBUG_DRAW_MODE_RTGI_RAY_SHARE,
-                    DEBUG_DRAW_MODE_RTGI_RAY_MATERIAL,
+                    DEBUG_DRAW_MODE_RTGI_TRACE_CLOCKS,
+                    DEBUG_DRAW_MODE_RTGI_RAYS_SHOT,
+                    DEBUG_DRAW_MODE_RTGI_RAYS_PER_TILE,
                     DEBUG_DRAW_MODE_RTGI_GUIDE_DIRECTION,
                     DEBUG_DRAW_MODE_RTGI_GUIDE_LOW_RES_DIRECTION,
                     DEBUG_DRAW_MODE_RTGI_DIFFUSE_AO_GUIDE,
-                    DEBUG_DRAW_MODE_RTGI_SPECULAR_HIT_DISTANCE,
                     DEBUG_DRAW_MODE_RTGI_DIFFUSE_PERCEPTUAL_MEAN,
-                    DEBUG_DRAW_MODE_RTGI_SPECULAR_PERCEPTUAL_MEAN,
                     DEBUG_DRAW_MODE_RTGI_DIFFUSE_AO_GUIDE_TEMPORAL,
-                    DEBUG_DRAW_MODE_RTGI_SPECULAR_HIT_DISTANCE_TEMPORAL,
                     DEBUG_DRAW_MODE_RTGI_DIFFUSE_PERCEPTUAL_MEAN_TEMPORAL,
-                    DEBUG_DRAW_MODE_RTGI_SPECULAR_PERCEPTUAL_MEAN_TEMPORAL,
                     DEBUG_DRAW_MODE_RTGI_DIFFUSE_SAMPLE_COUNT,
-                    DEBUG_DRAW_MODE_RTGI_SPECULAR_SAMPLE_COUNT,
                     DEBUG_DRAW_MODE_RTGI_DIFFUSE_TEMPORAL_REACTIVITY,
-                    DEBUG_DRAW_MODE_RTGI_SPECULAR_TEMPORAL_REACTIVITY,
-                    DEBUG_DRAW_MODE_RTGI_SPECULAR_VIRTUAL_AMOUNT,
                     DEBUG_DRAW_MODE_RTGI_HASH_GRID_CELLS,
                     DEBUG_DRAW_MODE_RTGI_HASH_GRID_RADIANCE,
                     DEBUG_DRAW_MODE_RTGI_HASH_GRID_SAMPLE_COUNT,
@@ -1618,20 +1590,19 @@ void UIEngine::ui_renderer_settings(RenderContext & render_context, ApplicationS
                 // Section tree node that shows the section's accumulated GPU time on its header line.
                 auto rtgi_section = [&](char const * name, std::initializer_list<u32> indices) -> bool {
                     bool const open = ImGui::TreeNodeEx(name, ImGuiTreeNodeFlags_None);
-                    if (indices.size() > 0) // sections without timers (e.g. Specular) show no time
+                    if (indices.size() > 0) // sections without timers (e.g. Material Overrides) show no time
                     {
                         ImGui::SameLine();
                         ImGui::TextDisabled("%8.1f us", rtgi_section_us(indices));
                     }
                     return open;
                 };
-                // Per-category sub blocks: General / Diffuse / Specular. PushID keeps same-named controls apart.
+                // Per-category sub blocks (General / Diffuse / ...). PushID keeps same-named controls apart.
                 auto rtgi_sub_begin = [](char const * label) { ImGui::SeparatorText(label); ImGui::PushID(label); };
                 auto rtgi_sub_end = []() { ImGui::PopID(); };
-                if (rtgi_section("Specular", {}))
+                if (rtgi_section("Material Overrides", {}))
                 {
-                    // Specular signal + material overrides. Per-stage specular settings live in each stage's Specular block.
-                    ImGui::Checkbox("Specular Enabled", reinterpret_cast<bool *>(&render_data.rtgi_settings.specular_enabled));
+                    // Art knobs applied in evaluate_material (all shading, not only RTGI).
                     ImGui::SliderFloat("Additive Upwards Gloss", &render_data.rtgi_settings.specular_upward_gloss, 0.0f, 1.0f);
                     ImGui::SetItemTooltip("Lowers roughness on surfaces facing up (wet / polished floors).");
                     ImGui::SliderFloat("Additive Total Gloss", &render_data.rtgi_settings.specular_total_gloss, 0.0f, 1.0f);
@@ -1656,16 +1627,7 @@ void UIEngine::ui_renderer_settings(RenderContext & render_context, ApplicationS
                     ImGui::SliderFloat("Ray Budget (rays/pixel)", &render_data.rtgi_settings.ray_percentage, 0.0f, 4.0f);
                     ImGui::SliderFloat("Min Ray Budget (guaranteed frac)", &render_data.rtgi_settings.min_ray_budget, 0.0f, 1.0f);
                     ImGui::SliderInt("Max Rays Per Pixel", &render_data.rtgi_settings.max_rays_per_pixel, 1, 32);
-                    ImGui::SetItemTooltip("Max rays (diffuse + specular, base included) a pixel may request per frame. A fully fresh pixel asks for exactly this many. Too many rays in one frame are temporally similar and form stripes. Never below the base rays (2 with specular).");
-                    {
-                        ImGui::SliderFloat("Diffuse/Spec Share Slope", &render_data.rtgi_settings.ray_share_slope, 0.0f, 4.0f, "%.2f");
-                        ImGui::SetItemTooltip("How strongly the visibly brighter signal (diffuse vs specular final radiance, in stops) takes the pixel's extra rays. 0 = even, 1 = linear ratio, 2 = squared ratio. Factors always sum to 2.");
-                        ImGui::SliderFloat("Metal Diffuse Tolerance (stops)", &render_data.rtgi_settings.ray_diffuse_metal_tolerance_stops, 0.0f, 0.5f, "%.3f");
-                        ImGui::SetItemTooltip("Diffuse extra rays fade out once leaving diffuse out would change the pixel by less than this many stops (material only). 0.1 -> full rays up to metalness ~0.93, none at 1. 0 = off.");
-                        ImGui::SliderFloat("Rough Specular Cutoff Start", &render_data.rtgi_settings.ray_specular_roughness_cutoff_start, 0.0f, 1.0f, "%.2f");
-                        ImGui::SliderFloat("Rough Specular Cutoff End", &render_data.rtgi_settings.ray_specular_roughness_cutoff_end, 0.0f, 1.0f, "%.2f");
-                        ImGui::SetItemTooltip("Specular extra rays fade from 1 at Start roughness to 0 at End roughness (base ray stays). Start >= End = off.");
-                    }
+                    ImGui::SetItemTooltip("Max rays (base included) a pixel may request per frame. A fully fresh pixel asks for exactly this many. Too many rays in one frame are temporally similar and form stripes.");
                     ImGui::Checkbox("Ray Redistribution", reinterpret_cast<bool *>(&render_data.rtgi_settings.use_ray_redistribution));
                     ImGui::Checkbox("Pioneer Guided Ray Bending", reinterpret_cast<bool *>(&render_data.rtgi_settings.pioneer_guiding_enabled));
                     ImGui::SliderFloat("Pioneer Trace Max Distance (m)", &render_data.rtgi_settings.guide_pioneer_trace_max_distance, 1.0f, 1024.0f);
@@ -1673,11 +1635,6 @@ void UIEngine::ui_renderer_settings(RenderContext & render_context, ApplicationS
                     rtgi_sub_begin("Diffuse");
                     ImGui::Checkbox("Trace Use STBN", reinterpret_cast<bool *>(&render_data.rtgi_settings.trace_use_stbn));
                     ImGui::SliderFloat("Guide Concentration", &render_data.rtgi_settings.guide_concentration, 0.0f, 1.0f);
-                    rtgi_sub_end();
-                    rtgi_sub_begin("Specular");
-                    ImGui::SliderFloat("Pioneer Guide Mix", &render_data.rtgi_settings.specular_guide_mix, 0.0f, 1.0f);
-                    ImGui::SetItemTooltip("Probability (at roughness 1) of drawing a specular ray from the pioneer guide lobe (MIS weighted).");
-                    ImGui::SliderFloat("Guide Concentration", &render_data.rtgi_settings.specular_guide_concentration, 0.0f, 1.0f);
                     rtgi_sub_end();
                     rtgi_sub_begin("Debug Ray Picker");
                     {
@@ -1718,7 +1675,7 @@ void UIEngine::ui_renderer_settings(RenderContext & render_context, ApplicationS
                                 ImGui::SetItemTooltip("Mean diffuse ray radiance (tone mapped with x / (1 + x), no exposure).");
                                 ImGui::SameLine();
                                 ImGui::BeginGroup();
-                                ImGui::Text("Diffuse rays: %u (%u hit, %u miss), specular rays: %u", ray_count, ray_count - std::min(ray_count, s_cast<u32>(rb_pick.rtgi_debug_ray_info.y)), s_cast<u32>(rb_pick.rtgi_debug_ray_info.y), s_cast<u32>(rb_pick.rtgi_debug_ray_info.z));
+                                ImGui::Text("Rays: %u (%u hit, %u miss)", ray_count, ray_count - std::min(ray_count, s_cast<u32>(rb_pick.rtgi_debug_ray_info.y)), s_cast<u32>(rb_pick.rtgi_debug_ray_info.y));
                                 ImGui::Text("Mean color: %.4f %.4f %.4f (luma %.4f)", mean.x, mean.y, mean.z, luma_mean);
                                 ImGui::Text("Mean hit distance: %.2f m", rb_pick.rtgi_debug_ray_info.x);
                                 ImGui::EndGroup();
@@ -1795,13 +1752,7 @@ void UIEngine::ui_renderer_settings(RenderContext & render_context, ApplicationS
                     {
                         char const * diffuse_modes[] = {"Coarse", "Fine"};
                         ImGui::Combo("Diffuse Hits", &render_data.rtgi_settings.diffuse_hit_shading, diffuse_modes, 2);
-                        ImGui::SetItemTooltip("Shading of diffuse ray hits. The pioneer trace is always coarse.");
-                        char const * specular_modes[] = {"Fine", "Coarse When Wide", "Coarse"};
-                        ImGui::Combo("Specular Hits", &render_data.rtgi_settings.specular_hit_shading, specular_modes, 3);
-                        ImGui::SetItemTooltip("Shading of specular ray hits. Coarse When Wide: coarse when the GGX cone at the hit covers at least the footprint below in PGI probe spacings, else fine. Repacked ray dispatch only: the classic trace shades Coarse When Wide fine.");
-                        ImGui::BeginDisabled(render_data.rtgi_settings.specular_hit_shading != RTGI_HIT_SHADING_SPECULAR_WIDE_COARSE);
-                        ImGui::SliderFloat("Coarse Footprint (probe spacings)", &render_data.rtgi_settings.specular_coarse_footprint, 0.1f, 8.0f, "%.2f", ImGuiSliderFlags_Logarithmic);
-                        ImGui::EndDisabled();
+                        ImGui::SetItemTooltip("Shading of ray hits. The pioneer trace is always coarse.");
                     }
                     rtgi_sub_end();
                     ImGui::TreePop();
@@ -1814,12 +1765,6 @@ void UIEngine::ui_renderer_settings(RenderContext & render_context, ApplicationS
                     ImGui::RadioButton("Monochromatic", &render_data.rtgi_settings.firefly_clamp_mode, 1);
                     ImGui::SliderFloat("Firefly Perceptual Tolerance", &render_data.rtgi_settings.firefly_perceptual_tolerance, 0.25f, 16.0f);
                     ImGui::SliderFloat("Ambient Occlusion Guide Max Pixel Range", &render_data.rtgi_settings.max_visibility_pixel_range, 1.0f, 128.0f);
-                    rtgi_sub_end();
-                    rtgi_sub_begin("Specular");
-                    ImGui::Checkbox("Firefly Filter Enabled", reinterpret_cast<bool *>(&render_data.rtgi_settings.specular_firefly_filter_enabled));
-                    ImGui::RadioButton("Multichromatic", &render_data.rtgi_settings.specular_firefly_clamp_mode, 0); ImGui::SameLine();
-                    ImGui::RadioButton("Monochromatic", &render_data.rtgi_settings.specular_firefly_clamp_mode, 1);
-                    ImGui::SliderFloat("Firefly Perceptual Tolerance", &render_data.rtgi_settings.specular_firefly_perceptual_tolerance, 0.25f, 16.0f);
                     rtgi_sub_end();
                     ImGui::TreePop();
                 }
@@ -1836,22 +1781,16 @@ void UIEngine::ui_renderer_settings(RenderContext & render_context, ApplicationS
                     ImGui::SliderInt("Sample Count", &render_data.rtgi_settings.pre_blur_sample_count, 1, 32);
                     ImGui::SliderInt("Iterations", &render_data.rtgi_settings.pre_blur_iterations, 1, 4);
                     ImGui::Checkbox("Ambient Occlusion Guide Radius Scaling", reinterpret_cast<bool *>(&render_data.rtgi_settings.pre_blur_ao_guiding));
-                    ImGui::SetItemTooltip("Shrinks the blur radius in occluded areas (AO guide from the diffuse rays). Scales both the diffuse disc and the specular lobe radius.");
+                    ImGui::SetItemTooltip("Shrinks the blur radius in occluded areas (AO guide from the rays).");
                     ImGui::SliderFloat("Radius Scaling Floor", &render_data.rtgi_settings.ao_guide_floor, 0.0f, 1.0f);
                     ImGui::Checkbox("Ray Count Sample Weighting", reinterpret_cast<bool *>(&render_data.rtgi_settings.pre_blur_ray_count_sample_weighting));
-                    ImGui::SetItemTooltip("Taps weighted by the rays they shot this frame (diffuse taps by diffuse rays, specular taps by specular rays).");
+                    ImGui::SetItemTooltip("Taps weighted by the rays they shot this frame.");
                     ImGui::Checkbox("Firefly Energy Compensation Enabled", reinterpret_cast<bool *>(&render_data.rtgi_settings.pre_blur_firefly_energy_compensation_enabled));
-                    ImGui::SetItemTooltip("Iteration 0: each signal's firefly clamp energy factor boosts its tap weights, spreading the clamped energy instead of losing it.");
+                    ImGui::SetItemTooltip("Iteration 0: the firefly clamp energy factor boosts the tap weights, spreading the clamped energy instead of losing it.");
                     rtgi_sub_end();
                     rtgi_sub_begin("Diffuse");
                     ImGui::Checkbox("Perceptual Radiance Difference Guiding", reinterpret_cast<bool *>(&render_data.rtgi_settings.pre_blur_perceptual_difference_guiding));
                     ImGui::SliderFloat("Perceptual Radiance Tolerance", &render_data.rtgi_settings.pre_blur_perceptual_radiance_guide_tolerance, 0.0f, 2.0f);
-                    rtgi_sub_end();
-                    rtgi_sub_begin("Specular");
-                    ImGui::Checkbox("BRDF Weighting", reinterpret_cast<bool *>(&render_data.rtgi_settings.pre_blur_brdf_weighting));
-                    ImGui::SetItemTooltip("Each donor's hit point (reflection direction x hit distance) is reconnected to the drain pixel. The drain's GGX lobe evaluated towards it (relative to its peak) weights the donor.");
-                    ImGui::SliderFloat("Blur Scale", &render_data.rtgi_settings.specular_pre_blur_scale, 0.0f, 4.0f);
-                    ImGui::SetItemTooltip("Scales the specular lobe-footprint radius; taps outside it are dropped (0 = no specular pre blur).");
                     rtgi_sub_end();
                     ImGui::TreePop();
                 }
@@ -1878,23 +1817,6 @@ void UIEngine::ui_renderer_settings(RenderContext & render_context, ApplicationS
                     ImGui::SliderFloat("Temporal Firefly Std Dev Clamp", &render_data.rtgi_settings.temporal_firefly_std_dev_clamp, 0.0f, 8.0f);
                     ImGui::SliderFloat("Variance Fast History Blend", &render_data.rtgi_settings.temporal_variance_fast_history_blend, 0.0f, 8.0f);
                     ImGui::SliderFloat("Parallax Penalty Strength", &render_data.rtgi_settings.temporal_parallax_penalty_strength, 0.0f, 4.0f);
-                    rtgi_sub_end();
-                    rtgi_sub_begin("Specular");
-                    ImGui::Checkbox("Accumulation Enabled", reinterpret_cast<bool *>(&render_data.rtgi_settings.specular_temporal_accumulation_enabled));
-                    ImGui::SliderFloat("Max Temporal Frames", &render_data.rtgi_settings.specular_max_temporal_frames, 1.0f, 128.0f);
-                    ImGui::SliderFloat("Fast Convergence Samples", &render_data.rtgi_settings.specular_fast_convergence_samples, 1.0f, 128.0f);
-                    ImGui::SetItemTooltip("Ray demand target for specular (capped by Max Temporal Frames).");
-                    ImGui::Checkbox("Fast History Enabled", reinterpret_cast<bool *>(&render_data.rtgi_settings.specular_fast_history_enabled));
-                    ImGui::SliderInt("Fast History Frames", &render_data.rtgi_settings.specular_fast_history_frames, 1, 15);
-                    ImGui::Checkbox("Temporal Firefly Filter Enabled", reinterpret_cast<bool *>(&render_data.rtgi_settings.specular_temporal_firefly_filter_enabled));
-                    ImGui::SliderFloat("Temporal Firefly Std Dev Clamp", &render_data.rtgi_settings.specular_temporal_firefly_std_dev_clamp, 0.0f, 8.0f);
-                    ImGui::SliderFloat("Variance Fast History Blend", &render_data.rtgi_settings.specular_temporal_variance_fast_history_blend, 0.0f, 8.0f);
-                    ImGui::SliderFloat("Parallax Penalty Strength", &render_data.rtgi_settings.specular_temporal_parallax_penalty_strength, 0.0f, 4.0f);
-                    ImGui::Checkbox("Specular Virtual Motion Reprojection", reinterpret_cast<bool *>(&render_data.rtgi_settings.specular_virtual_reprojection));
-                    ImGui::Checkbox("Catmull-Rom History", reinterpret_cast<bool *>(&render_data.rtgi_settings.specular_catrom_history));
-                    ImGui::SetItemTooltip("Fetch specular history with a 12-tap Catmull-Rom (sharper under motion) where the full footprint is valid; bilinear otherwise.");
-                    ImGui::SliderFloat("Reprojection Disagreement Strength", &render_data.rtgi_settings.specular_reprojection_disagreement_strength, 0.0f, 4.0f);
-                    ImGui::SetItemTooltip("Shortens the specular history where surface and virtual motion reprojection disagree (in stops).");
                     rtgi_sub_end();
                     rtgi_sub_begin("Hash Grid");
                     ImGui::Checkbox("Enabled", reinterpret_cast<bool *>(&render_data.rtgi_settings.hash_grid_enabled));
@@ -1943,18 +1865,12 @@ void UIEngine::ui_renderer_settings(RenderContext & render_context, ApplicationS
                         }
                     }
                     ImGui::Checkbox("Ambient Occlusion Guide Radius Scaling", reinterpret_cast<bool *>(&render_data.rtgi_settings.post_blur_ao_guiding));
-                    ImGui::SetItemTooltip("Shrinks the blur width in occluded areas (temporal AO guide). Scales both the diffuse and the specular width.");
+                    ImGui::SetItemTooltip("Shrinks the blur width in occluded areas (temporal AO guide).");
                     ImGui::SliderFloat("Radius Scaling Floor", &render_data.rtgi_settings.post_blur_ao_guide_floor, 0.0f, 1.0f);
                     rtgi_sub_end();
                     rtgi_sub_begin("Diffuse");
                     ImGui::Checkbox("Perceptual Radiance Difference Guiding", reinterpret_cast<bool *>(&render_data.rtgi_settings.post_blur_perceptual_difference_guiding));
                     ImGui::SliderFloat("Perceptual Radiance Difference Tolerance", &render_data.rtgi_settings.post_blur_perceptual_radiance_guide_tolerance, 0.0f, 2.0f);
-                    rtgi_sub_end();
-                    rtgi_sub_begin("Specular");
-                    ImGui::SliderFloat("Blur Scale", &render_data.rtgi_settings.specular_post_blur_scale, 0.0f, 4.0f);
-                    ImGui::SetItemTooltip("Scales the specular lobe-footprint width (capped at Max Width; 0 = no specular post blur).");
-                    ImGui::SliderInt("Max Width", &render_data.rtgi_settings.post_blur_max_width, 1, 32);
-                    ImGui::SetItemTooltip("Cap of the specular lobe blur width in half-res pixels.");
                     rtgi_sub_end();
                     ImGui::TreePop();
                 }
@@ -1969,10 +1885,6 @@ void UIEngine::ui_renderer_settings(RenderContext & render_context, ApplicationS
                     rtgi_sub_end();
                     rtgi_sub_begin("Diffuse");
                     ImGui::Checkbox("SH Resolve Enabled", reinterpret_cast<bool *>(&render_data.rtgi_settings.sh_resolve_enabled));
-                    rtgi_sub_end();
-                    rtgi_sub_begin("Specular");
-                    ImGui::Checkbox("Detail Normal + Gloss Weighting", reinterpret_cast<bool *>(&render_data.rtgi_settings.specular_upscale_detail_weighting));
-                    ImGui::SetItemTooltip("Upscale weights specular taps by full-res detail normal vs half-res specular normal + gloss. Off = diffuse-style geometry weights only.");
                     rtgi_sub_end();
                     ImGui::TreePop();
                 }
@@ -2695,8 +2607,7 @@ void UIEngine::ui_rt_lab(RenderContext & render_context, ApplicationState & app_
         if (analysis_open && ImGui::CollapsingHeader("Debug Views"))
         {
             debug_mode_sub_selector("rt lab debug visualization", &rt_lab_debug_visualization, {
-                DEBUG_DRAW_MODE_RTGI_TOTAL_RAYS_SHOT,
-                DEBUG_DRAW_MODE_RTGI_DIFFUSE_RAYS_SHOT,
+                DEBUG_DRAW_MODE_RTGI_RAYS_SHOT,
                 DEBUG_DRAW_MODE_RT_LAB_SAMPLE_COUNT,
                 DEBUG_DRAW_MODE_RT_LAB_HISTORY_CUTS,
                 DEBUG_DRAW_MODE_RT_LAB_COARSE_ANTI_LAG,
@@ -3825,39 +3736,11 @@ void ui_rtgi_statistics(RenderContext & render_context)
             u32 const budget = rb.rtgi_ray_budget;
             f32 const half_res_pixels = std::max(1.0f, static_cast<f32>((render_data.settings.render_target_size.x / 2) * (render_data.settings.render_target_size.y / 2)));
             u32 const requested = base_rays + extra_rays;
-            u32 const req_d = rb.rtgi_requested_diffuse_rays;
-            u32 const req_s = rb.rtgi_requested_specular_rays;
-            u32 const shot_d = rb.rtgi_shot_diffuse_rays;
-            u32 const shot_s = rb.rtgi_shot_specular_rays;
-            u32 const shot = shot_d + shot_s;
+            u32 const requested_rays = rb.rtgi_requested_rays;
+            u32 const shot = rb.rtgi_shot_rays;
             auto pct = [](u32 part, u32 whole) -> f32 { return whole > 0 ? 100.0f * static_cast<f32>(part) / static_cast<f32>(whole) : 0.0f; };
             ImGui::SeparatorText("Rays this frame");
-            if (ImGui::BeginTable("##rtgi_ray_stats", 4, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV))
-            {
-                ImGui::TableSetupColumn("");
-                ImGui::TableSetupColumn("Diffuse");
-                ImGui::TableSetupColumn("Specular");
-                ImGui::TableSetupColumn("Total");
-                ImGui::TableHeadersRow();
-                auto row = [](char const * label, char const * fmt, auto d, auto s, auto t)
-                {
-                    ImGui::TableNextRow();
-                    ImGui::TableSetColumnIndex(0);
-                    ImGui::TextUnformatted(label);
-                    ImGui::TableSetColumnIndex(1);
-                    ImGui::Text(fmt, d);
-                    ImGui::TableSetColumnIndex(2);
-                    ImGui::Text(fmt, s);
-                    ImGui::TableSetColumnIndex(3);
-                    ImGui::Text(fmt, t);
-                };
-                row("Requested", "%u", req_d, req_s, req_d + req_s);
-                row("Shot", "%u", shot_d, shot_s, shot);
-                row("Share of shot", "%.0f%%", pct(shot_d, shot), pct(shot_s, shot), shot > 0 ? 100.0f : 0.0f);
-                row("Fulfilled", "%.0f%%", pct(shot_d, req_d), pct(shot_s, req_s), pct(shot, req_d + req_s));
-                row("Shot / half-res px", "%.2f", static_cast<f32>(shot_d) / half_res_pixels, static_cast<f32>(shot_s) / half_res_pixels, static_cast<f32>(shot) / half_res_pixels);
-                ImGui::EndTable();
-            }
+            ImGui::Text("Requested %u, shot %u (%.0f%% fulfilled), %.2f shot / half-res px", requested_rays, shot, pct(shot, requested_rays), static_cast<f32>(shot) / half_res_pixels);
             ImGui::Text("Requested base %u + extra %u, budget %u", base_rays, extra_rays, budget);
             if (render_data.rtgi_settings.use_repacked_ray_dispatch != 0)
             {
@@ -3868,38 +3751,29 @@ void ui_rtgi_statistics(RenderContext & render_context)
                 ImGui::Text("Hit shading: sharp %u (%.0f%%), coarse %u (%.0f%%), miss %u (%.0f%%)", shade_sharp, pct(shade_sharp, shade_total), shade_coarse, pct(shade_coarse, shade_total), shade_miss, pct(shade_miss, shade_total));
                 ImGui::SetItemTooltip("Rays shaded with full material + light shading (sharp) vs PGI radiance (coarse) vs sky (miss) this frame.");
             }
-            if (shot > 0)
-            {
-                ImGui::Text("%s gets more rays (%.0f%% of shot)", shot_d >= shot_s ? "Diffuse" : "Specular", std::max(pct(shot_d, shot), pct(shot_s, shot)));
-            }
             {
                 // Sum over geometry pixels of min(history / max history, 1), averaged.
                 f32 const conv_pixels = static_cast<f32>(rb.rtgi_convergence_pixels) * static_cast<f32>(RTGI_CONVERGENCE_SCALE);
-                f32 const conv_d = conv_pixels > 0.0f ? static_cast<f32>(rb.rtgi_convergence_diffuse_sum) / conv_pixels : 0.0f;
-                f32 const conv_s = conv_pixels > 0.0f ? static_cast<f32>(rb.rtgi_convergence_specular_sum) / conv_pixels : 0.0f;
-                bool const spec_on = render_data.rtgi_settings.specular_enabled != 0;
-                f32 const conv_t = spec_on ? 0.5f * (conv_d + conv_s) : conv_d;
+                f32 const convergence = conv_pixels > 0.0f ? static_cast<f32>(rb.rtgi_convergence_sum) / conv_pixels : 0.0f;
                 ImGui::SeparatorText("Ray distribution & history length");
-                ImGui::Text("Mean convergence: diffuse %.1f%%, specular %.1f%%, total %.1f%%", 100.0f * conv_d, 100.0f * conv_s, 100.0f * conv_t);
+                ImGui::Text("Mean convergence: %.1f%%", 100.0f * convergence);
                 // Percent of geometry pixels per bucket of history / fast convergence target: buckets 0..14 split
                 // [0, target) evenly, bucket 15 = at or above the target (no extra rays requested).
                 constexpr int bucket_count = RTGI_CONVERGENCE_BUCKETS;
                 f32 const pixel_count = std::max(1.0f, static_cast<f32>(rb.rtgi_convergence_pixels));
-                std::array<f32, 2 * bucket_count> hist = {};
+                std::array<f32, bucket_count> hist = {};
                 for (int b = 0; b < bucket_count; ++b)
                 {
-                    hist[b] = 100.0f * static_cast<f32>(rb.rtgi_convergence_histogram_diffuse[b]) / pixel_count;
-                    hist[bucket_count + b] = 100.0f * static_cast<f32>(rb.rtgi_convergence_histogram_specular[b]) / pixel_count;
+                    hist[b] = 100.0f * static_cast<f32>(rb.rtgi_convergence_histogram[b]) / pixel_count;
                 }
-                f32 const diffuse_target = std::max(render_data.rtgi_settings.fast_convergence_samples, 1.0f);
-                f32 const specular_target = std::max(std::min(render_data.rtgi_settings.specular_fast_convergence_samples, render_data.rtgi_settings.specular_max_temporal_frames), 1.0f);
+                f32 const target = std::max(render_data.rtgi_settings.fast_convergence_samples, 1.0f);
                 constexpr int line_points = bucket_count - 1; // last bucket (>= target) is shown as text, not on the line
                 std::array<f32, line_points> line_x = {};
                 for (int b = 0; b < line_points; ++b)
                 {
                     line_x[b] = 100.0f * (static_cast<f32>(b) + 0.5f) / static_cast<f32>(line_points); // bucket center, % of target
                 }
-                ImGui::Text("At target (no extra rays): diffuse %.1f%%, specular %.1f%%", hist[bucket_count - 1], spec_on ? hist[2 * bucket_count - 1] : 0.0f);
+                ImGui::Text("At target (no extra rays): %.1f%%", hist[bucket_count - 1]);
 
                 // Left: requested vs shot rays per half-res pixel (blocks), budget as a line. Right: history distribution.
                 if (ImGui::BeginTable("##rtgi_ray_plots", 2, ImGuiTableFlags_SizingStretchSame))
@@ -3908,19 +3782,14 @@ void ui_rtgi_statistics(RenderContext & render_context)
                     ImGui::TableNextColumn();
                     if (ImPlot::BeginPlot("Samples / half-res px##rtgi_ray_blocks", ImVec2(-1.0f, plot_height), ImPlotFlags_NoMouseText))
                     {
-                        // Series = signal (diffuse blue, specular orange, same colors as the history lines),
-                        // groups = requested / shot / revived. Series-major: [diffuse req, shot, revived][specular ...].
-                        // Revived = samples the hash grid revive wrote this frame (diffuse only; the grid holds no specular).
+                        // Requested / shot / revived (samples the hash grid revive wrote this frame).
                         f32 const revived_samples = static_cast<f32>(rb.rtgi_revived_samples) / static_cast<f32>(RTGI_REVIVE_SAMPLE_SCALE);
-                        std::array<f32, 6> blocks = {
-                            static_cast<f32>(req_d) / half_res_pixels,
-                            static_cast<f32>(shot_d) / half_res_pixels,
+                        std::array<f32, 3> blocks = {
+                            static_cast<f32>(requested_rays) / half_res_pixels,
+                            static_cast<f32>(shot) / half_res_pixels,
                             revived_samples / half_res_pixels,
-                            static_cast<f32>(req_s) / half_res_pixels,
-                            static_cast<f32>(shot_s) / half_res_pixels,
-                            0.0f,
                         };
-                        static char const * const block_series[] = {"diffuse", "specular"};
+                        static char const * const block_series[] = {"samples"};
                         static constexpr double group_ticks[] = {0.0, 1.0, 2.0};
                         static char const * const group_labels[] = {"requested", "shot", "revived"};
                         double const budget_per_px = static_cast<double>(budget) / static_cast<double>(half_res_pixels);
@@ -3945,32 +3814,26 @@ void ui_rtgi_statistics(RenderContext & render_context)
                             return std::snprintf(buff, size, "%.0f", total);
                         }, &total_samples_scale);
                         ImPlot::SetupLegend(ImPlotLocation_NorthEast);
-                        ImPlot::PlotBarGroups(block_series, blocks.data(), spec_on ? 2 : 1, 3, 0.7);
+                        ImPlot::PlotBarGroups(block_series, blocks.data(), 1, 3, 0.7);
                         ImPlot::PlotInfLines("budget", &budget_per_px, 1, ImPlotInfLinesFlags_Horizontal);
                         ImPlot::EndPlot();
                     }
-                    ImGui::SetItemTooltip("Samples per half-res pixel this frame (blue diffuse, orange specular; a traced ray is one sample): requested, shot, and revived (history samples the hash grid revive wrote, %u pixels). Horizontal line = hard sample budget (diffuse + specular). Left axis: samples per half-res pixel, right axis: total samples.", rb.rtgi_revived_pixels);
+                    ImGui::SetItemTooltip("Samples per half-res pixel this frame (a traced ray is one sample): requested, shot, and revived (history samples the hash grid revive wrote, %u pixels). Horizontal line = hard sample budget. Left axis: samples per half-res pixel, right axis: total samples.", rb.rtgi_revived_pixels);
                     ImGui::TableNextColumn();
                     if (ImPlot::BeginPlot("History distribution##rtgi_history_lines", ImVec2(-1.0f, plot_height), ImPlotFlags_NoMouseText))
                     {
-                        char diffuse_label[48];
-                        char specular_label[48];
-                        std::snprintf(diffuse_label, sizeof(diffuse_label), "diffuse (target %.0f)", diffuse_target);
-                        std::snprintf(specular_label, sizeof(specular_label), "specular (target %.0f)", specular_target);
+                        char label[48];
+                        std::snprintf(label, sizeof(label), "history (target %.0f)", target);
                         // Fixed scale on both axes (locked, no auto fit / pan / zoom) so frames and A/B runs compare directly.
                         ImPlot::SetupAxes("history, % of target", "% of pixels", ImPlotAxisFlags_Lock, ImPlotAxisFlags_Lock);
                         ImPlot::SetupAxisLimits(ImAxis_X1, 0.0, 100.0, ImGuiCond_Always);
                         ImPlot::SetupAxisLimits(ImAxis_Y1, 0.0, 25.0, ImGuiCond_Always);
                         ImPlot::SetupLegend(ImPlotLocation_NorthEast);
-                        ImPlot::PlotLine(diffuse_label, line_x.data(), hist.data(), line_points);
-                        if (spec_on)
-                        {
-                            ImPlot::PlotLine(specular_label, line_x.data(), hist.data() + bucket_count, line_points);
-                        }
+                        ImPlot::PlotLine(label, line_x.data(), hist.data(), line_points);
                         ImPlot::EndPlot();
                     }
-                    ImGui::SetItemTooltip("Geometry pixels per history bucket below the fast convergence target (the ray demand target): %d buckets of %.2f diffuse / %.2f specular samples. Pixels at or above the target are listed above. %u pixels.",
-                        line_points, diffuse_target / line_points, specular_target / line_points, rb.rtgi_convergence_pixels);
+                    ImGui::SetItemTooltip("Geometry pixels per history bucket below the fast convergence target (the ray demand target): %d buckets of %.2f samples. Pixels at or above the target are listed above. %u pixels.",
+                        line_points, target / line_points, rb.rtgi_convergence_pixels);
                     ImGui::EndTable();
                 }
             }

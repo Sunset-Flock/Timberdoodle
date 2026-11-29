@@ -15,9 +15,9 @@
 // Shade passes of the split trace / shade (repacked ray-list path): shade the rays the slim split trace
 // (ray_gen_split, rtgi_trace.hlsl) recorded, one compute pass per shade list (rtgi_shade.hlsl), each dispatched
 // indirectly over its list:
-//   entry_shade_sharp:  specular hits, full material evaluation + light shading (sun shadow via ray query, VSM for
+//   entry_shade_sharp:  fine hits (diffuse_hit_shading FINE), full material evaluation + light shading (sun shadow via ray query, VSM for
 //                       point / spot lights).
-//   entry_shade_coarse: diffuse hits, PGI radiance cache only.
+//   entry_shade_coarse: coarse hits, PGI radiance cache only.
 //   entry_shade_miss:   misses, sky.
 // Separate pipelines, so the cheap passes never pay the register footprint of the full shading. All three are recorded
 // in ONE task without barriers between them (disjoint ray_result entries), so they overlap; one timer covers them.

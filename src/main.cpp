@@ -31,8 +31,7 @@ static void print_usage()
         "                                       src/application_test_plan.cpp), results in <out>/<name>_results.json.\n"
         "  --name <label>                       Output file prefix (perf test, default perf).\n"
         "  --debug-draw <mode>                  Start with this DEBUG_DRAW_MODE_* index (shader_shared/shared.inl).\n"
-        "  --no-specular                        Start with the RTGI specular channel disabled (A/B comparisons).\n"
-        "  --upward-gloss <0..1>                Start with this RTGI 'Upward Gloss' value.\n"
+        "  --upward-gloss <0..1>                Start with this 'Upward Gloss' material override value.\n"
         "  --rt-lab                             Start with the RT Lab denoiser instead of the RTGI denoiser.\n"
         "  --rt-lab-half-res                    Start with the RT Lab custom preset at half resolution (implies --rt-lab).\n"
         "  --rt-lab-progressive                 Start with the RT Lab progressive preset active (implies --rt-lab).\n"
@@ -93,7 +92,6 @@ int main(int argc, char const * const * argv)
     std::vector<PerfTestView> cameras = {};
     i32vec2 resolution = {1024, 1024};
     i32 debug_draw_mode = 0;
-    bool no_specular = false;
     bool rt_lab = false;
     bool rt_lab_half_res = false;
     bool rt_lab_progressive = false;
@@ -128,7 +126,6 @@ int main(int argc, char const * const * argv)
         }
         else if (arg == "--perf-test") { perf_test = true; }
         else if (arg == "--test-plan" && has_values(1)) { test_plan_path = argv[++i]; }
-        else if (arg == "--no-specular") { no_specular = true; }
         else if (arg == "--rt-lab")
         {
             rt_lab = true;
@@ -283,7 +280,6 @@ int main(int argc, char const * const * argv)
 
     Application app = Application(resolution);
     app.set_debug_draw_mode(debug_draw_mode);
-    if (no_specular) { app.set_rtgi_specular_enabled(false); }
     if (flashlight) { app.set_flashlight_enabled(true); }
     if (upward_gloss.has_value()) { app.set_upward_gloss(upward_gloss.value()); }
     if (rt_lab)
