@@ -27,7 +27,7 @@ DAXA_TH_IMAGE(COLOR_ATTACHMENT, REGULAR_2D, color_image) // the debug image: pro
 DAXA_TH_IMAGE(DEPTH_ATTACHMENT, REGULAR_2D, depth_image)
 DAXA_TH_IMAGE_TYPED(SAMPLE, daxa::Texture2DArrayId<daxa_f32vec4>, probe_color)
 DAXA_TH_IMAGE_TYPED(SAMPLE, daxa::Texture2DArrayId<daxa_f32vec2>, probe_visibility)
-DAXA_TH_IMAGE_TYPED(SAMPLE, daxa::Texture2DArrayId<daxa_f32vec4>, probe_info)
+DAXA_TH_IMAGE_TYPED(SAMPLE, daxa::Texture2DArrayId<daxa_u32vec4>, probe_info)
 DAXA_TH_IMAGE_TYPED(SAMPLE, daxa::Texture2DArrayId<daxa_u32>, probe_requests)
 DAXA_TH_TLAS_PTR(READ, tlas)
 DAXA_DECL_TASK_HEAD_END
@@ -54,6 +54,7 @@ DAXA_TH_IMAGE_TYPED(SAMPLE, daxa::Texture2DArrayId<daxa_f32vec4>, trace_result)
 DAXA_TH_IMAGE_TYPED(WRITE, daxa::RWTexture2DArrayId<daxa_f32vec4>, trace_summary)
 DAXA_TH_IMAGE_TYPED(WRITE, daxa::RWTexture2DArrayId<daxa_u32>, trace_summary_count)
 DAXA_TH_BUFFER_PTR(READ, daxa_BufferPtr(daxa_u32), probe_ray_cdf)
+DAXA_TH_IMAGE_TYPED(SAMPLE, daxa::Texture2DArrayId<daxa_u32vec4>, probe_info)
 DAXA_DECL_TASK_HEAD_END
 
 struct PGITraceIntegratePush
@@ -66,7 +67,7 @@ DAXA_TH_BUFFER_PTR(READ_WRITE_CONCURRENT, daxa_RWBufferPtr(RenderGlobalData), gl
 DAXA_TH_BUFFER_PTR(READ | INDIRECT_COMMAND_READ, daxa_BufferPtr(PGIIndirections), probe_indirections)
 DAXA_TH_IMAGE_TYPED(READ_WRITE, daxa::RWTexture2DArrayId<daxa_f32vec4>, probe_color)
 DAXA_TH_IMAGE_TYPED(READ_WRITE, daxa::RWTexture2DArrayId<daxa_f32vec2>, probe_visibility)
-DAXA_TH_IMAGE_TYPED(SAMPLE, daxa::Texture2DArrayId<daxa_f32vec4>, probe_info)
+DAXA_TH_IMAGE_TYPED(SAMPLE, daxa::Texture2DArrayId<daxa_u32vec4>, probe_info)
 DAXA_TH_IMAGE_TYPED(SAMPLE, daxa::Texture2DArrayId<daxa_f32vec4>, trace_result)
 DAXA_TH_IMAGE_TYPED(SAMPLE, daxa::Texture2DArrayId<daxa_u32>, trace_count)
 DAXA_DECL_TASK_HEAD_END
@@ -80,8 +81,8 @@ struct PGIUpdateProbeTexelsPush
 DAXA_DECL_COMPUTE_TASK_HEAD_BEGIN(PGIUpdateProbesH)
 DAXA_TH_BUFFER_PTR(READ_WRITE_CONCURRENT, daxa_RWBufferPtr(RenderGlobalData), globals)
 DAXA_TH_BUFFER_PTR(READ | INDIRECT_COMMAND_READ, daxa_BufferPtr(PGIIndirections), probe_indirections)
-DAXA_TH_IMAGE_TYPED(READ_WRITE, daxa::RWTexture2DArrayId<daxa_f32vec4>, probe_info)
-DAXA_TH_IMAGE_TYPED(SAMPLE, daxa::Texture2DArrayId<daxa_f32vec4>, probe_info_copy)
+DAXA_TH_IMAGE_TYPED(READ_WRITE, daxa::RWTexture2DArrayId<daxa_u32vec4>, probe_info)
+DAXA_TH_IMAGE_TYPED(SAMPLE, daxa::Texture2DArrayId<daxa_u32vec4>, probe_info_copy)
 DAXA_TH_IMAGE_TYPED(SAMPLE, daxa::Texture2DArrayId<daxa_f32vec4>, trace_result)
 DAXA_TH_IMAGE_TYPED(READ_WRITE, daxa::RWTexture2DArrayId<daxa_u32>, requests)
 DAXA_TH_IMAGE_TYPED(SAMPLE, daxa::Texture2DArrayId<daxa_f32vec4>, probe_color)
@@ -143,7 +144,7 @@ DAXA_DECL_COMPUTE_TASK_HEAD_BEGIN(PGIInspectH)
 DAXA_TH_BUFFER_PTR(READ_WRITE_CONCURRENT, daxa_RWBufferPtr(RenderGlobalData), globals)
 DAXA_TH_BUFFER_PTR(READ, daxa_BufferPtr(PGIIndirections), probe_indirections)
 DAXA_TH_IMAGE_TYPED(SAMPLE, daxa::Texture2DArrayId<daxa_f32vec4>, probe_color)
-DAXA_TH_IMAGE_TYPED(SAMPLE, daxa::Texture2DArrayId<daxa_f32vec4>, probe_info)
+DAXA_TH_IMAGE_TYPED(SAMPLE, daxa::Texture2DArrayId<daxa_u32vec4>, probe_info)
 DAXA_TH_IMAGE_TYPED(SAMPLE, daxa::Texture2DArrayId<daxa_f32vec2>, probe_visibility)
 DAXA_TH_IMAGE_TYPED(SAMPLE, daxa::Texture2DArrayId<daxa_u32>, probe_requests)
 DAXA_TH_IMAGE_TYPED(SAMPLE, daxa::Texture2DArrayId<daxa_f32vec4>, trace_result)
@@ -163,10 +164,12 @@ struct PGIInspectPush
 
 DAXA_DECL_COMPUTE_TASK_HEAD_BEGIN(PGIPreUpdateProbesH)
 DAXA_TH_BUFFER_PTR(READ_WRITE_CONCURRENT, daxa_RWBufferPtr(RenderGlobalData), globals)
-DAXA_TH_IMAGE_TYPED(READ_WRITE, daxa::RWTexture2DArrayId<daxa_f32vec4>, probe_info)
-DAXA_TH_IMAGE_TYPED(READ_WRITE, daxa::RWTexture2DArrayId<daxa_f32vec4>, probe_info_copy)
+DAXA_TH_IMAGE_TYPED(READ_WRITE, daxa::RWTexture2DArrayId<daxa_u32vec4>, probe_info)
+DAXA_TH_IMAGE_TYPED(READ_WRITE, daxa::RWTexture2DArrayId<daxa_u32vec4>, probe_info_copy)
 DAXA_TH_IMAGE_TYPED(READ_WRITE, daxa::RWTexture2DArrayId<daxa_u32>, requests)
 DAXA_TH_BUFFER_PTR(WRITE, daxa_RWBufferPtr(PGIIndirections), probe_indirections)
+DAXA_TH_BUFFER_PTR(READ_WRITE, daxa_RWBufferPtr(PGIAtlasAllocator), probe_atlas_allocator)
+DAXA_TH_BUFFER_PTR(READ_WRITE, daxa_RWBufferPtr(daxa_u32), probe_ray_cdf)
 DAXA_DECL_TASK_HEAD_END
 
 struct PGIPreUpdateProbesPush
@@ -174,6 +177,18 @@ struct PGIPreUpdateProbesPush
     PGIPreUpdateProbesH::AttachmentShaderBlob attach;
     daxa_u32* workgroups_finished;
     daxa_u32 total_workgroups;
+};
+
+#define PGI_ATLAS_MAINTENANCE_WG_SIZE 256
+
+DAXA_DECL_COMPUTE_TASK_HEAD_BEGIN(PGIAtlasMaintenanceH)
+DAXA_TH_BUFFER_PTR(READ_WRITE_CONCURRENT, daxa_RWBufferPtr(RenderGlobalData), globals)
+DAXA_TH_BUFFER_PTR(READ_WRITE, daxa_RWBufferPtr(PGIAtlasAllocator), probe_atlas_allocator)
+DAXA_DECL_TASK_HEAD_END
+
+struct PGIAtlasMaintenancePush
+{
+    PGIAtlasMaintenanceH::AttachmentShaderBlob attach;
 };
 
 #define PGI_EVAL_SCREEN_IRRADIANCE_XY 8
@@ -185,7 +200,7 @@ DAXA_TH_IMAGE_TYPED(READ_WRITE_CONCURRENT, daxa::RWTexture2DId<daxa_f32vec4>, de
 DAXA_TH_IMAGE_TYPED(SAMPLE, daxa::Texture2DId<daxa_f32>, main_cam_depth)
 DAXA_TH_IMAGE_TYPED(SAMPLE, daxa::Texture2DId<daxa_u32>, main_cam_face_normals)
 DAXA_TH_IMAGE_TYPED(SAMPLE, daxa::Texture2DId<daxa_u32>, main_cam_detail_normals)
-DAXA_TH_IMAGE_TYPED(SAMPLE, daxa::Texture2DArrayId<daxa_f32vec4>, probe_info)
+DAXA_TH_IMAGE_TYPED(SAMPLE, daxa::Texture2DArrayId<daxa_u32vec4>, probe_info)
 DAXA_TH_IMAGE_TYPED(SAMPLE, daxa::Texture2DArrayId<daxa_f32vec4>, probe_color)
 DAXA_TH_IMAGE_TYPED(SAMPLE, daxa::Texture2DArrayId<daxa_f32vec2>, probe_visibility)
 DAXA_TH_IMAGE_TYPED(READ_WRITE, daxa::RWTexture2DArrayId<daxa_u32>, probe_requests)

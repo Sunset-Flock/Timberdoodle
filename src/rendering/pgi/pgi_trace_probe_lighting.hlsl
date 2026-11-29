@@ -15,7 +15,7 @@ DAXA_TH_BUFFER_PTR(READ, daxa_BufferPtr(PGIIndirections), probe_indirections)
 DAXA_TH_IMAGE_TYPED(SAMPLE, daxa::Texture2DArrayIndex<daxa_u32vec4>, light_mask_volume)
 DAXA_TH_IMAGE_TYPED(SAMPLE, daxa::Texture2DArrayIndex<daxa_f32vec4>, probe_color)
 DAXA_TH_IMAGE_TYPED(SAMPLE, daxa::Texture2DArrayIndex<daxa_f32vec2>, probe_visibility)
-DAXA_TH_IMAGE_TYPED(SAMPLE, daxa::Texture2DArrayIndex<daxa_f32vec4>, probe_info)
+DAXA_TH_IMAGE_TYPED(SAMPLE, daxa::Texture2DArrayIndex<daxa_u32vec4>, probe_info)
 DAXA_TH_IMAGE_TYPED(READ_WRITE, daxa::RWTexture2DArrayIndex<daxa_u32>, probe_requests)
 DAXA_TH_IMAGE_ID(SAMPLE, REGULAR_2D, sky_transmittance)
 DAXA_TH_IMAGE_ID(SAMPLE, REGULAR_2D, sky)
@@ -197,7 +197,7 @@ void entry_ray_gen()
     // Without guiding it is shot at its own trace texel, with guiding at the texel the probe ray cdf assigns it.
     // The noise seed is the same for all threads processing a probe: this is important to be able to efficiently
     // reconstruct data between tracing and the probe texel integration / updates.
-    float2 probe_uv = pgi_probe_ray_uv(reg_settings, reg_cascade, (uint*)(push.attach.probe_ray_cdf), probe_index, frame_index,
+    float2 probe_uv = pgi_probe_ray_uv(reg_settings, (uint*)(push.attach.probe_ray_cdf), probe_info.atlas_slot, probe_index, frame_index,
         uint(probe_texel.y * reg_settings.probe_trace_resolution + probe_texel.x));
 
     float3 probe_normal = pgi_probe_uv_to_probe_normal(probe_uv);

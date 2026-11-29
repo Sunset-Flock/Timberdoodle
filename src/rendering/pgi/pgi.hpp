@@ -30,6 +30,8 @@ struct PGIState
     // Flat buffer, per probe texel inclusive prefix sum of the radiance luma weights (texel_count u32 per probe in stable probe order),
     // the cdf used to importance sample probe rays.
     daxa::ExternalTaskBuffer probe_ray_cdf = daxa::ExternalTaskBuffer(daxa::ExternalTaskBufferInfo{.name = "default init pgi probe ray cdf buffer"});
+    // PGIAtlasAllocator + free list + dead list (probe_atlas_capacity u32 each).
+    daxa::ExternalTaskBuffer probe_atlas_allocator = daxa::ExternalTaskBuffer(daxa::ExternalTaskBufferInfo{.name = "default init pgi probe atlas allocator buffer"});
     // Host visible data of the selected probe (PGIInspectData), made with the first graph.
     daxa::ExternalTaskBuffer inspect_buffer = daxa::ExternalTaskBuffer(daxa::ExternalTaskBufferInfo{.name = "pgi probe inspect"});
 
@@ -51,6 +53,8 @@ auto pgi_trace_integrate_compile_info() -> daxa::ComputePipelineCompileInfo2 con
 
 auto pgi_pre_update_probes_compute_compile_info() -> daxa::ComputePipelineCompileInfo2 const&;
 
+auto pgi_atlas_maintenance_compile_info() -> daxa::ComputePipelineCompileInfo2 const&;
+
 auto pgi_eval_screen_irradiance_compute_compile_info() -> daxa::ComputePipelineCompileInfo2 const&;
 
 auto pgi_draw_debug_probes_compile_info() -> daxa::RasterPipelineCompileInfo2;
@@ -65,6 +69,7 @@ void pgi_inspect_callback(daxa::TaskInterface ti, RenderContext* render_context,
 void pgi_trace_integrate_callback(daxa::TaskInterface ti, RenderContext* render_context, PGIState* pgi_state);
 void pgi_trace_probe_rays_callback(daxa::TaskInterface ti, RenderContext* render_context, PGIState* pgi_state);
 void pgi_pre_update_probes_callback(daxa::TaskInterface ti, RenderContext* render_context, PGIState* pgi_state);
+void pgi_atlas_maintenance_callback(daxa::TaskInterface ti, RenderContext* render_context, PGIState* pgi_state);
 void pgi_eval_screen_irradiance_callback(daxa::TaskInterface ti, RenderContext* render_context, PGIState* pgi_state);
 
 auto pgi_significant_settings_change(PGISettings const & prev, PGISettings const & curr) -> bool;

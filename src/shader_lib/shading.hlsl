@@ -194,7 +194,7 @@ func shade_material<ShadingQuality SHADING_QUALITY, LIGHT_VIS_TESTER_T : LightVi
     Texture2DArray<uint4> light_mask_volume,
     Texture2DArray<float4> probe_color,
     Texture2DArray<float2> probe_visibility,
-    Texture2DArray<float4> probe_infos,
+    Texture2DArray<uint4> probe_infos,
     RWTexture2DArray<uint> probe_requests,
     uint pgi_request_mode,
     float ambient_occlusion = 1.0f

@@ -31,6 +31,8 @@
 #define PGI_TRACE_TEX_PROBES_X (1u << 8u)
 #define PGI_MAX_REQUESTED_PROBES (1u << 18u)
 #define PGI_MAX_CASCADES (16)
+// Probe info atlas slot of a probe without one.
+#define PGI_PROBE_ATLAS_SLOT_NONE (~0u)
 
 // greater precision for depth testing, leaks less, requires less rays.
 // makes direct use of probe irradiance look visible uglier due to non smooth depth interpolation.
@@ -84,6 +86,9 @@ struct PGISettings
     daxa_u32 probe_ray_count TIDO_DEFAULT_VALUE(PGI_TRACE_RES * PGI_TRACE_RES / 2);
     daxa_u32 probe_ray_rows TIDO_DEFAULT_VALUE(PGI_TRACE_RES / 2);
     daxa_i32 cascade_count TIDO_DEFAULT_VALUE(6);
+    // Probe texels (color, visibility, ray cdf) live in an atlas shared by all cascades. Only active probes own an atlas slot.
+    // Size of the atlas relative to the worst case (every probe of every cascade active).
+    daxa_f32 probe_atlas_size TIDO_DEFAULT_VALUE(0.2f);
     daxa_f32 cascade_blend TIDO_DEFAULT_VALUE(0.3f);
     // Non photorealistic factor.
     // Allows lights past the cosine cutoff to still contribute to a probes lighting.
@@ -103,5 +108,20 @@ struct PGISettings
     daxa_f32 irradiance_resolution_w_border_rcp;
     daxa_f32 visibility_resolution_w_border;
     daxa_f32 visibility_resolution_w_border_rcp;
+    // The atlas has the layout of the probe textures (probe_count.xy probes per layer), only the layer count differs.
+    daxa_i32 probe_atlas_layers;
+    daxa_u32 probe_atlas_capacity;
     PGICascade cascades[PGI_MAX_CASCADES];
 };
+
+// Probe atlas slot allocator. Followed by two u32 arrays of probe_atlas_capacity entries: the free list and the dead list.
+// The pre update pops slots for new probes from the end of the free list and pushes the slots of dying probes into the dead list.
+// The atlas maintenance afterwards removes the popped slots from the free list and appends the dead list to it.
+struct PGIAtlasAllocator
+{
+    daxa_u32 initialized;
+    daxa_u32 free_count;
+    daxa_u32 pop_count;     // Can be larger than free_count, the pops past it failed (atlas full).
+    daxa_u32 dead_count;
+};
+DAXA_DECL_BUFFER_PTR(PGIAtlasAllocator)

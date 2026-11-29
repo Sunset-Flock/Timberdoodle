@@ -89,6 +89,7 @@ namespace RenderTimes
                 "PRE_UPDATE_PROBES",
                 "UPDATE_PROBES",
                 "UPDATE_PROBE_TEXELS",
+                "ATLAS_MAINTENANCE",
                 "EVAL_SCREEN_IRRADIANCE",
             },
         },

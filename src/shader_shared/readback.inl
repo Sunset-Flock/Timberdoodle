@@ -4,6 +4,7 @@
 
 #include "geometry_pipeline.inl"
 #include "shared.inl"
+#include "pgi.inl"
 
 // RT Lab convergence error estimate (rt_lab_convergence.hlsl): signed luminance difference histogram bins and the
 // fixed point scale of the error sums.
@@ -45,8 +46,20 @@ struct ReadbackValues
     daxa_u32 hovered_triangle_in_meshlet;
     // Written in command:  
     daxa_u32 first_pass_meshlet_bitfield_requested_dynamic_size;       
-    // Written by pgi probe update
-    daxa_u32 requested_probes;
+    // Written by the PGI pre update, one entry per cascade (statistics, see ui_pgi_statistics). Counts include the probes past the
+    // PGI_MAX_REQUESTED_PROBES / PGI_MAX_UPDATES_PER_FRAME caps (the UI compares the sums against them).
+    daxa_u32 pgi_active_probes[PGI_MAX_CASCADES];          // requested (direct or indirect) this frame
+    daxa_u32 pgi_direct_probes[PGI_MAX_CASCADES];          // directly requested (by screen shading)
+    daxa_u32 pgi_valid_probes[PGI_MAX_CASCADES];           // active and validity >= 1 (placed, no longer moving)
+    daxa_u32 pgi_fresh_probes[PGI_MAX_CASCADES];           // active and validity < 0.5 (new / reset, fast update)
+    daxa_u32 pgi_updated_probes[PGI_MAX_CASCADES];         // scheduled for an update this frame
+    daxa_u32 pgi_direct_request_cells[PGI_MAX_CASCADES];   // cells whose direct request timer was refreshed during the last frame
+    daxa_u32 pgi_indirect_request_cells[PGI_MAX_CASCADES]; // same for the indirect request timer
+    daxa_u32 pgi_atlas_failed_probes[PGI_MAX_CASCADES];    // requested probes that got no atlas slot (atlas full), they stay inactive
+    // Written by the PGI atlas maintenance.
+    daxa_u32 pgi_atlas_used_slots;
+    daxa_u32 pgi_atlas_allocations;
+    daxa_u32 pgi_atlas_frees;
     
     // Written by vsm debug statistics
     daxa_u32 cached_pages;

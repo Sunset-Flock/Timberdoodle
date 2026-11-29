@@ -40,7 +40,7 @@ struct RtgiShadeContext
     daxa::Texture2DArrayIndex<daxa_u32vec4> light_mask_volume;
     daxa::Texture2DArrayIndex<daxa_f32vec4> pgi_color;
     daxa::Texture2DArrayIndex<daxa_f32vec2> pgi_visibility;
-    daxa::Texture2DArrayIndex<daxa_f32vec4> pgi_info;
+    daxa::Texture2DArrayIndex<daxa_u32vec4> pgi_info;
     daxa::RWTexture2DArrayIndex<daxa_u32> pgi_requests;
     VSMGlobals* vsm_globals;
     VSMPointLight* vsm_point_lights;

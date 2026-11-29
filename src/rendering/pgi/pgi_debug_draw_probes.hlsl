@@ -78,7 +78,8 @@ func entry_fragment_draw_debug_probes(DrawDebugProbesVertexToPixel vertToPix) ->
     PGISettings* settings = &push.attach.globals.pgi_settings;
     PGISettings reg_settings = *settings;
     PGICascade reg_cascade = settings->cascades[vertToPix.probe_index.w];
-    int3 stable_index = pgi_probe_to_stable_index(reg_settings, reg_cascade, vertToPix.probe_index);
+    PGIProbeInfo probe_info = PGIProbeInfo::load(reg_settings, reg_cascade, push.attach.probe_info.get(), vertToPix.probe_index);
+    int3 atlas_index = pgi_probe_atlas_index(reg_settings, probe_info.atlas_slot);
 
     // Probe picking: the fragment under the cursor writes its probe, the closest one wins.
     if (reg_settings.probe_inspect_pick)
@@ -103,10 +104,10 @@ func entry_fragment_draw_debug_probes(DrawDebugProbesVertexToPixel vertToPix) ->
 
     const bool sampleRadiance = reg_settings.debug_probe_draw_mode == PGI_DEBUG_PROBE_DRAW_MODE_RADIANCE || reg_settings.debug_probe_draw_mode == PGI_DEBUG_PROBE_DRAW_MODE_RADIANCE_REFLECTION;
     
-    int3 color_sample_stable_index = stable_index;
+    int3 color_sample_atlas_index = atlas_index;
     if (sampleRadiance)
     {
-        color_sample_stable_index.z += reg_settings.cascade_count * reg_settings.probe_count.z;
+        color_sample_atlas_index.z += reg_settings.probe_atlas_layers;
     }
     const bool sample_color_nearest = reg_settings.debug_probe_draw_mode == PGI_DEBUG_PROBE_DRAW_MODE_RADIANCE;
 
@@ -116,10 +117,10 @@ func entry_fragment_draw_debug_probes(DrawDebugProbesVertexToPixel vertToPix) ->
     {
         sample_direction = reflect(view_ray, vertToPix.normal);
     }
-    float4 color_hysteresis = pgi_sample_probe_color(push.attach.globals, reg_settings, sample_direction, push.attach.probe_color.get(), color_sample_stable_index, sample_color_nearest);
+    float4 color_hysteresis = pgi_sample_probe_color(push.attach.globals, reg_settings, sample_direction, push.attach.probe_color.get(), color_sample_atlas_index, sample_color_nearest);
     float3 color = color_hysteresis.rgb;
     float hysteresis = color_hysteresis.a;
-    float2 visibility = 0.01f * pgi_sample_probe_visibility(push.attach.globals, reg_settings, vertToPix.normal, push.attach.probe_visibility.get(), stable_index);
+    float2 visibility = 0.01f * pgi_sample_probe_visibility(push.attach.globals, reg_settings, vertToPix.normal, push.attach.probe_visibility.get(), atlas_index);
     float mean = abs(visibility.x);
     float mean2 = visibility.y;
 

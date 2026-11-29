@@ -43,7 +43,7 @@ DAXA_TH_BUFFER_PTR(READ, daxa_BufferPtr(MeshInstancesBufferHead), mesh_instances
 DAXA_TH_IMAGE_TYPED(SAMPLE, daxa::Texture2DArrayId<daxa_u32vec4>, light_mask_volume)
 DAXA_TH_IMAGE_TYPED(SAMPLE, daxa::Texture2DArrayId<daxa_f32vec4>, pgi_color)
 DAXA_TH_IMAGE_TYPED(SAMPLE, daxa::Texture2DArrayId<daxa_f32vec2>, pgi_visibility)
-DAXA_TH_IMAGE_TYPED(SAMPLE, daxa::Texture2DArrayId<daxa_f32vec4>, pgi_info)
+DAXA_TH_IMAGE_TYPED(SAMPLE, daxa::Texture2DArrayId<daxa_u32vec4>, pgi_info)
 DAXA_TH_IMAGE_TYPED(SAMPLE, daxa::RWTexture2DArrayId<daxa_u32>, pgi_requests)
 DAXA_TH_IMAGE_TYPED(SAMPLE, daxa::Texture2DArrayId<daxa_f32vec4>, rtgi_per_pixel_diffuse) // OPTIONAL
 DAXA_TH_IMAGE_TYPED(SAMPLE, daxa::Texture2DArrayId<daxa_f32vec4>, rtgi_per_pixel_specular) // OPTIONAL, pre-filtered incoming specular radiance

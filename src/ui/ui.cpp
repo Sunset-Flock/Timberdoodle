@@ -1282,6 +1282,8 @@ void UIEngine::ui_renderer_settings(RenderContext & render_context, ApplicationS
                     "1_OF_64", // PGI_UPDATE_RATE_1_OF_64
                 };
                 ImGui::Combo("Update Rate", &render_data.pgi_settings.update_rate, update_rates.data(), s_cast<i32>(update_rates.size()));
+                ImGui::SliderFloat("Probe Atlas Size", &render_data.pgi_settings.probe_atlas_size, 0.01f, 1.0f, "%.2f");
+                ImGui::SetItemTooltip("Probe atlas slots relative to the worst case (every probe of every cascade active).\nOnly active probes own a slot, requested probes that get none (atlas full) stay inactive.");
                 ImGui::InputInt("Probe Surface Resolution", &render_data.pgi_settings.probe_color_resolution);
                 ImGui::InputInt("Probe Trace Resolution  ", &render_data.pgi_settings.probe_trace_resolution);
                 ImGui::Checkbox("Probe Ray Guiding", reinterpret_cast<bool *>(&render_data.pgi_settings.probe_ray_guiding));
@@ -3691,35 +3693,207 @@ void UIEngine::ui_pgi_statistics(RenderContext & render_context)
 {
     if (ImGui::CollapsingHeader("Probe Global Illumination"))
     {
-        u32 heavy_ray_count = 512000;
-        u32 super_heavy_ray_count = 1024000;
-        auto & render_data = render_context.render_data;
-        u32 total_probes = render_data.pgi_settings.probe_count.x * render_data.pgi_settings.probe_count.y * render_data.pgi_settings.probe_count.z * render_data.pgi_settings.cascade_count;
-        static u32 updated_probes = 0;
-        static u32 ray_count = 0;
-        if ((render_data.frame_index % 11) == 0)
+        auto const & render_data = render_context.render_data;
+        auto const & pgi = render_data.pgi_settings;
+        if (!pgi.enabled)
         {
-            updated_probes = render_context.general_readback.requested_probes;
-            ray_count = render_data.pgi_settings.probe_ray_count * render_context.general_readback.requested_probes;
+            ImGui::TextDisabled("PGI is disabled.");
+            return;
         }
-        ImGui::Text(fmt::format("Total Probe Count {}", total_probes).c_str());
-        ImGui::Text(fmt::format("PGI Updated Probes {:>7} / {:>7} = {}%%",
-            updated_probes,
-            total_probes,
-            float(updated_probes) / float(total_probes) * 100.0f)
-                .c_str());
-        if (ray_count > super_heavy_ray_count)
+        i32 const cascade_count = std::clamp(pgi.cascade_count, 1, PGI_MAX_CASCADES);
+
+        // Per cascade counters of the pre update (readback). Snapshot every few frames so the numbers stay readable.
+        struct CascadeStats
         {
-            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetColorU32(ImVec4(1.0f, 0.0f, 0.0f, 1.0f)));
+            u32 active = 0;
+            u32 direct = 0;
+            u32 valid = 0;
+            u32 fresh = 0;
+            u32 updated = 0;
+            u32 direct_cells = 0;
+            u32 indirect_cells = 0;
+            u32 failed = 0;
+        };
+        static std::array<CascadeStats, PGI_MAX_CASCADES> stats = {};
+        static u32 atlas_used_slots = 0;
+        static u32 atlas_allocations = 0;
+        static u32 atlas_frees = 0;
+        if ((render_data.frame_index % 10) == 0)
+        {
+            auto const & rb = render_context.general_readback;
+            for (i32 c = 0; c < PGI_MAX_CASCADES; ++c)
+            {
+                stats[c] = CascadeStats{
+                    .active = rb.pgi_active_probes[c],
+                    .direct = rb.pgi_direct_probes[c],
+                    .valid = rb.pgi_valid_probes[c],
+                    .fresh = rb.pgi_fresh_probes[c],
+                    .updated = rb.pgi_updated_probes[c],
+                    .direct_cells = rb.pgi_direct_request_cells[c],
+                    .indirect_cells = rb.pgi_indirect_request_cells[c],
+                    .failed = rb.pgi_atlas_failed_probes[c],
+                };
+            }
+            atlas_used_slots = rb.pgi_atlas_used_slots;
+            atlas_allocations = rb.pgi_atlas_allocations;
+            atlas_frees = rb.pgi_atlas_frees;
         }
-        else if (ray_count > heavy_ray_count)
+        CascadeStats total = {};
+        for (i32 c = 0; c < cascade_count; ++c)
         {
-            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 0.0f, 1.0f)));
+            total.active += stats[c].active;
+            total.direct += stats[c].direct;
+            total.valid += stats[c].valid;
+            total.fresh += stats[c].fresh;
+            total.updated += stats[c].updated;
+            total.direct_cells += stats[c].direct_cells;
+            total.indirect_cells += stats[c].indirect_cells;
+            total.failed += stats[c].failed;
         }
-        ImGui::Text(fmt::format("Rays Shoot this frame {}", ray_count).c_str());
-        if (ray_count > heavy_ray_count)
+        u64 const grid_probes = static_cast<u64>(pgi.probe_count.x) * static_cast<u64>(pgi.probe_count.y) * static_cast<u64>(pgi.probe_count.z);
+        u64 const total_probes = grid_probes * static_cast<u64>(cascade_count);
+        auto pct = [](f64 part, f64 whole) -> f64 { return whole > 0.0 ? 100.0 * part / whole : 0.0; };
+
+        static constexpr std::array<char const *, 6> update_rate_names = {"full", "1 of 2", "1 of 8", "1 of 16", "1 of 32", "1 of 64"};
+        char const * const update_rate_name = (pgi.update_rate >= 0 && pgi.update_rate < static_cast<i32>(update_rate_names.size())) ? update_rate_names[pgi.update_rate] : "?";
+        ImGui::Text("%d cascades of %d x %d x %d probes (%llu probes), update rate %s", cascade_count, pgi.probe_count.x, pgi.probe_count.y, pgi.probe_count.z,
+            static_cast<unsigned long long>(total_probes), update_rate_name);
+        ImGui::Text("Texels: irradiance / radiance %d, visibility %d, trace %d, %u rays per probe", pgi.probe_color_resolution, pgi.probe_visibility_resolution,
+            pgi.probe_trace_resolution, pgi.probe_ray_count);
+
+        ImGui::SeparatorText("Probe usage");
+        ImGuiTableFlags const table_flags = ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV;
+        if (ImGui::BeginTable("##pgi_cascade_stats", 9, table_flags))
         {
-            ImGui::PopStyleColor(1);
+            ImGui::TableSetupColumn("Cascade");
+            ImGui::TableSetupColumn("Spacing");
+            ImGui::TableSetupColumn("Active");
+            ImGui::TableSetupColumn("Load");
+            ImGui::TableSetupColumn("Direct");
+            ImGui::TableSetupColumn("Valid");
+            ImGui::TableSetupColumn("Fresh");
+            ImGui::TableSetupColumn("Updated");
+            ImGui::TableSetupColumn("Requests");
+            ImGui::TableHeadersRow();
+            static constexpr std::array<char const *, 9> column_tooltips = {
+                "",
+                "Probe spacing of the cascade (largest axis).",
+                "Probes requested this frame (directly or indirectly): the probes PGI keeps alive and may update.",
+                "Active / existing probes of the cascade. Red: requested probes of the cascade got no atlas slot (atlas full), they are ignored.",
+                "Active probes requested directly (by screen shading). The rest are only requested indirectly (by probe and ray hit shading).",
+                "Active probes with validity >= 1: placed, no longer repositioning.",
+                "Active probes with validity < 0.5: new or reset (they update at 1 of 2 and take every new value completely).",
+                "Probes scheduled for an update this frame, and in brackets the mean frames between two updates of an active probe (active / updated).",
+                "Cells (8 probes each) whose request timer got refreshed during the last frame: direct / indirect.",
+            };
+            for (i32 col = 1; col < static_cast<i32>(column_tooltips.size()); ++col)
+            {
+                ImGui::TableSetColumnIndex(col);
+                ImGui::TableHeader(ImGui::TableGetColumnName(col));
+                ImGui::SetItemTooltip("%s", column_tooltips[col]);
+            }
+            auto row = [&](char const * label, f32 spacing, CascadeStats const & s, u64 existing)
+            {
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn();
+                ImGui::TextUnformatted(label);
+                ImGui::TableNextColumn();
+                if (spacing > 0.0f)
+                {
+                    ImGui::Text("%.2f m", spacing);
+                }
+                ImGui::TableNextColumn();
+                ImGui::Text("%u", s.active);
+                ImGui::TableNextColumn();
+                if (s.failed > 0)
+                {
+                    ImGui::TextColored(ImVec4(1.0f, 0.2f, 0.2f, 1.0f), "%.1f%% (%u failed)", pct(f64(s.active), f64(existing)), s.failed);
+                }
+                else
+                {
+                    ImGui::Text("%.1f%%", pct(f64(s.active), f64(existing)));
+                }
+                ImGui::TableNextColumn();
+                ImGui::Text("%u", s.direct);
+                ImGui::TableNextColumn();
+                ImGui::Text("%u", s.valid);
+                ImGui::TableNextColumn();
+                ImGui::Text("%u", s.fresh);
+                ImGui::TableNextColumn();
+                if (s.updated > 0)
+                {
+                    ImGui::Text("%u (%.1f)", s.updated, f32(s.active) / f32(s.updated));
+                }
+                else
+                {
+                    ImGui::Text("0");
+                }
+                ImGui::TableNextColumn();
+                ImGui::Text("%u / %u", s.direct_cells, s.indirect_cells);
+            };
+            for (i32 c = 0; c < cascade_count; ++c)
+            {
+                auto const & spacing = pgi.cascades[c].probe_spacing;
+                char label[16];
+                std::snprintf(label, sizeof(label), "%d", c);
+                row(label, std::max(spacing.x, std::max(spacing.y, spacing.z)), stats[c], grid_probes);
+            }
+            row("Total", 0.0f, total, total_probes);
+            ImGui::EndTable();
+        }
+
+        ImGui::SeparatorText("This frame");
+        {
+            // Lists past their capacity silently drop probes: warn.
+            ImVec4 const warn_color = ImVec4(1.0f, 0.35f, 0.2f, 1.0f);
+            bool const active_over = total.active > PGI_MAX_REQUESTED_PROBES;
+            bool const updates_over = total.updated > PGI_MAX_UPDATES_PER_FRAME;
+            ImGui::TextColored(active_over ? warn_color : ImGui::GetStyleColorVec4(ImGuiCol_Text), "Active list %u / %u (%.1f%%)%s", total.active, PGI_MAX_REQUESTED_PROBES,
+                pct(f64(total.active), f64(PGI_MAX_REQUESTED_PROBES)), active_over ? " FULL: probes dropped" : "");
+            ImGui::TextColored(updates_over ? warn_color : ImGui::GetStyleColorVec4(ImGuiCol_Text), "Update list %u / %u (%.1f%%)%s", total.updated, PGI_MAX_UPDATES_PER_FRAME,
+                pct(f64(total.updated), f64(PGI_MAX_UPDATES_PER_FRAME)), updates_over ? " FULL: updates dropped" : "");
+            u64 const rays = static_cast<u64>(std::min(total.updated, PGI_MAX_UPDATES_PER_FRAME)) * static_cast<u64>(pgi.probe_ray_count);
+            ImVec4 const ray_color = rays > 1024000u ? ImVec4(1.0f, 0.0f, 0.0f, 1.0f) : (rays > 512000u ? ImVec4(1.0f, 1.0f, 0.0f, 1.0f) : ImGui::GetStyleColorVec4(ImGuiCol_Text));
+            ImGui::TextColored(ray_color, "Rays %llu (%.1f per active probe and frame)", static_cast<unsigned long long>(rays), total.active > 0 ? f32(rays) / f32(total.active) : 0.0f);
+            ImGui::Text("Updated %.1f%% of the active probes, %.2f%% of all probes", pct(f64(total.updated), f64(total.active)), pct(f64(total.updated), f64(total_probes)));
+        }
+
+        ImGui::SeparatorText("Probe atlas");
+        {
+            u32 const capacity = pgi.probe_atlas_capacity;
+            bool const atlas_full = total.failed > 0;
+            ImVec4 const fill_color = atlas_full ? ImVec4(1.0f, 0.2f, 0.2f, 1.0f) : ImGui::GetStyleColorVec4(ImGuiCol_Text);
+            ImGui::TextColored(fill_color, "Slots %u / %u used (%.1f%%), %d layers%s", atlas_used_slots, capacity, pct(f64(atlas_used_slots), f64(capacity)),
+                pgi.probe_atlas_layers, atlas_full ? " FULL" : "");
+            ImGui::Text("This frame: %u allocated, %u freed, %u failed", atlas_allocations, atlas_frees, total.failed);
+            char overlay[48];
+            std::snprintf(overlay, sizeof(overlay), "%.1f%% of the atlas in use", pct(f64(atlas_used_slots), f64(capacity)));
+            ImGui::ProgressBar(capacity > 0u ? f32(f64(atlas_used_slots) / f64(capacity)) : 0.0f, ImVec2(-FLT_MIN, 0.0f), overlay);
+        }
+
+        ImGui::SeparatorText("Memory (persistent probe data)");
+        {
+            // Texels live in the atlas (per slot), probe info and cell requests stay dense (per probe of the grids).
+            u64 const color_res = static_cast<u64>(pgi.probe_color_resolution);
+            u64 const visibility_res = static_cast<u64>(pgi.probe_visibility_resolution);
+            u64 const color_bytes = 8u * (color_res + 2u) * (color_res + 2u) * 2u; // R16G16B16A16, irradiance + radiance layers, 1 texel border
+            u64 const visibility_bytes = 4u * (visibility_res + 2u) * (visibility_res + 2u); // R16G16, 1 texel border
+            u64 const cdf_bytes = 4u * color_res * color_res; // ray guiding cdf
+            u64 const slot_bytes = color_bytes + visibility_bytes + cdf_bytes + 2u * 4u; // + free and dead list entry
+            u64 const dense_bytes = 16u + 4u; // probe info (R32G32B32A32_UINT) + cell requests (R32)
+            u64 const atlas_bytes = slot_bytes * static_cast<u64>(pgi.probe_atlas_capacity);
+            u64 const grid_bytes = dense_bytes * total_probes;
+            u64 const total_bytes = atlas_bytes + grid_bytes;
+            u64 const used_bytes = slot_bytes * static_cast<u64>(atlas_used_slots) + dense_bytes * static_cast<u64>(total.active);
+            u64 const wasted_bytes = total_bytes > used_bytes ? total_bytes - used_bytes : 0u;
+            u64 const dense_equivalent_bytes = (slot_bytes + dense_bytes) * total_probes;
+            auto mib = [](u64 bytes) -> f64 { return f64(bytes) / (1024.0 * 1024.0); };
+            ImGui::Text("Per slot %.2f KiB (irradiance + radiance %.2f, visibility %.2f, cdf %.2f), per probe %llu B (info + requests)", f64(slot_bytes) / 1024.0,
+                f64(color_bytes) / 1024.0, f64(visibility_bytes) / 1024.0, f64(cdf_bytes) / 1024.0, static_cast<unsigned long long>(dense_bytes));
+            ImGui::Text("Total %.1f MiB (atlas %.1f, grids %.1f), dense would be %.1f MiB", mib(total_bytes), mib(atlas_bytes), mib(grid_bytes), mib(dense_equivalent_bytes));
+            ImGui::Text("Used %.1f MiB, wasted %.1f MiB (%.1f%%), waste factor %.1fx", mib(used_bytes), mib(wasted_bytes), pct(f64(wasted_bytes), f64(total_bytes)),
+                used_bytes > 0u ? f64(total_bytes) / f64(used_bytes) : 0.0);
+            ImGui::SetItemTooltip("Used = slots in use + the info of the active probes. Waste factor = allocated / used.");
         }
     }
 }

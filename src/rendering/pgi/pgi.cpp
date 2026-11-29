@@ -99,6 +99,7 @@ MAKE_COMPUTE_COMPILE_INFO(pgi_update_probe_texels_pipeline_compile_info, "./src/
 MAKE_COMPUTE_COMPILE_INFO(pgi_update_probes_compile_info, "./src/rendering/pgi/pgi_update.hlsl", "entry_update_probe")
 MAKE_COMPUTE_COMPILE_INFO(pgi_inspect_compile_info, "./src/rendering/pgi/pgi_update.hlsl", "entry_pgi_inspect")
 MAKE_COMPUTE_COMPILE_INFO(pgi_trace_integrate_compile_info, "./src/rendering/pgi/pgi_update.hlsl", "entry_pgi_trace_integrate")
+MAKE_COMPUTE_COMPILE_INFO(pgi_atlas_maintenance_compile_info, "./src/rendering/pgi/pgi_update.hlsl", "entry_pgi_atlas_maintenance")
 MAKE_COMPUTE_COMPILE_INFO(pgi_pre_update_probes_compute_compile_info, "./src/rendering/pgi/pgi_update.hlsl", "entry_pre_update_probes")
 
 MAKE_COMPUTE_COMPILE_INFO(pgi_eval_screen_irradiance_compute_compile_info, "./src/rendering/pgi/pgi_eval_screen_irradiance.hlsl", "enty_eval_screen_irradiance")
@@ -318,6 +319,16 @@ void pgi_pre_update_probes_callback(daxa::TaskInterface ti, RenderContext* rende
     ti.recorder.dispatch({dispatch_x,dispatch_y,dispatch_z});
 }
 
+void pgi_atlas_maintenance_callback(daxa::TaskInterface ti, RenderContext* render_context, [[maybe_unused]] PGIState* pgi_state)
+{
+    auto gpu_timer = render_context->render_times.scoped_gpu_timer(ti.recorder, RenderTimes::index<"PGI","ATLAS_MAINTENANCE">());
+    PGIAtlasMaintenancePush push = {};
+    push.attach = ti.attachment_shader_blob;
+    ti.recorder.set_pipeline(*render_context->gpu_context->compute_pipelines.at(pgi_atlas_maintenance_compile_info().name));
+    ti.recorder.push_constant(push);
+    ti.recorder.dispatch({1, 1, 1});
+}
+
 void pgi_trace_probe_rays_callback(daxa::TaskInterface ti, RenderContext* render_context, PGIState* pgi_state)
 {
     auto const & AT = PGITraceProbeLightingH::Info::AT;
@@ -393,6 +404,7 @@ auto pgi_significant_settings_change(PGISettings const & prev, PGISettings const
         prev.probe_color_resolution != curr.probe_color_resolution ||
         prev.probe_trace_resolution != curr.probe_trace_resolution ||
         prev.probe_visibility_resolution != curr.probe_visibility_resolution ||
+        prev.probe_atlas_layers != curr.probe_atlas_layers ||
         prev.enabled != curr.enabled;
     return significant_settings_changed;
 }
@@ -487,6 +499,15 @@ void pgi_resolve_settings(PGISettings const & prev_settings, RenderGlobalData & 
     render_data.pgi_settings.irradiance_resolution_w_border_rcp = 1.0f / static_cast<float>(render_data.pgi_settings.probe_color_resolution + 2);;
     render_data.pgi_settings.visibility_resolution_w_border = static_cast<float>(render_data.pgi_settings.probe_visibility_resolution + 2);
     render_data.pgi_settings.visibility_resolution_w_border_rcp = 1.0f / static_cast<float>(render_data.pgi_settings.probe_visibility_resolution + 2);
+
+    {
+        // The atlas has the layout of the probe textures, the worst case (every probe active) are probe_count.z * cascade_count layers.
+        auto & pgi = render_data.pgi_settings;
+        pgi.probe_atlas_size = std::clamp(pgi.probe_atlas_size, 0.01f, 1.0f);
+        i32 const worst_case_layers = pgi.probe_count.z * pgi.cascade_count;
+        pgi.probe_atlas_layers = std::clamp(static_cast<i32>(std::ceil(pgi.probe_atlas_size * static_cast<f32>(worst_case_layers))), 1, worst_case_layers);
+        pgi.probe_atlas_capacity = static_cast<u32>(pgi.probe_atlas_layers * pgi.probe_count.x * pgi.probe_count.y);
+    }
 }
 
 void PGIState::initialize(daxa::Device& device)
@@ -533,6 +554,10 @@ void PGIState::recreate_and_clear(daxa::Device& device, PGISettings const & sett
     {
         device.destroy_buffer(this->probe_ray_cdf.id());
     }
+    if (!this->probe_atlas_allocator.id().is_empty())
+    {
+        device.destroy_buffer(this->probe_atlas_allocator.id());
+    }
 
     daxa::ImageId probe_color_image = device.create_image({
         .dimensions = 2,
@@ -542,7 +567,7 @@ void PGIState::recreate_and_clear(daxa::Device& device, PGISettings const & sett
             static_cast<u32>(settings.probe_count.y * (settings.probe_color_resolution + 2)),
             1
         },
-        .array_layer_count = static_cast<u32>(settings.probe_count.z * settings.cascade_count * 2),
+        .array_layer_count = static_cast<u32>(settings.probe_atlas_layers * 2),
         .usage = daxa::ImageUsageFlagBits::TRANSFER_DST | 
                 daxa::ImageUsageFlagBits::TRANSFER_SRC | 
                 daxa::ImageUsageFlagBits::SHADER_STORAGE |
@@ -557,7 +582,7 @@ void PGIState::recreate_and_clear(daxa::Device& device, PGISettings const & sett
             static_cast<u32>(settings.probe_count.y * (settings.probe_visibility_resolution + 2)),
             1
         },
-        .array_layer_count = static_cast<u32>(settings.probe_count.z * settings.cascade_count),
+        .array_layer_count = static_cast<u32>(settings.probe_atlas_layers),
         .usage = daxa::ImageUsageFlagBits::TRANSFER_DST | 
                 daxa::ImageUsageFlagBits::TRANSFER_SRC | 
                 daxa::ImageUsageFlagBits::SHADER_STORAGE |
@@ -566,7 +591,7 @@ void PGIState::recreate_and_clear(daxa::Device& device, PGISettings const & sett
     });
     daxa::ImageId probe_info_image = device.create_image({
         .dimensions = 2,
-        .format = daxa::Format::R32G32B32A32_SFLOAT,
+        .format = daxa::Format::R32G32B32A32_UINT,
         .size = {
             static_cast<u32>(settings.probe_count.x),
             static_cast<u32>(settings.probe_count.y),
@@ -596,9 +621,13 @@ void PGIState::recreate_and_clear(daxa::Device& device, PGISettings const & sett
     });
     // Never written probes read as 0, which the consumer treats as "no cdf yet".
     daxa::BufferId probe_ray_cdf_buffer = device.create_buffer({
-        .size = static_cast<u64>(settings.probe_count.x) * static_cast<u64>(settings.probe_count.y) * static_cast<u64>(settings.probe_count.z) *
-                static_cast<u64>(settings.cascade_count) * static_cast<u64>(settings.probe_color_resolution * settings.probe_color_resolution) * sizeof(u32),
+        .size = static_cast<u64>(settings.probe_atlas_capacity) * static_cast<u64>(settings.probe_color_resolution * settings.probe_color_resolution) * sizeof(u32),
         .name = "pgi probe ray cdf",
+    });
+    // Cleared = not initialized, the atlas maintenance fills the free list.
+    daxa::BufferId probe_atlas_allocator_buffer = device.create_buffer({
+        .size = sizeof(PGIAtlasAllocator) + static_cast<u64>(settings.probe_atlas_capacity) * 2 * sizeof(u32),
+        .name = "pgi probe atlas allocator",
     });
 
     this->probe_color = daxa::ExternalTaskImage({
@@ -621,9 +650,13 @@ void PGIState::recreate_and_clear(daxa::Device& device, PGISettings const & sett
         .buffer = probe_ray_cdf_buffer,
         .name = "pgi probe ray cdf",
     });
+    this->probe_atlas_allocator = daxa::ExternalTaskBuffer({
+        .buffer = probe_atlas_allocator_buffer,
+        .name = "pgi probe atlas allocator",
+    });
 
-    probe_color_view = this->probe_color.view().layers(0, static_cast<u32>(settings.probe_count.z * settings.cascade_count * 2));
-    probe_visibility_view = this->probe_visibility.view().layers(0, static_cast<u32>(settings.probe_count.z * settings.cascade_count));
+    probe_color_view = this->probe_color.view().layers(0, static_cast<u32>(settings.probe_atlas_layers * 2));
+    probe_visibility_view = this->probe_visibility.view().layers(0, static_cast<u32>(settings.probe_atlas_layers));
     probe_info_view = this->probe_info.view().layers(0, static_cast<u32>(settings.probe_count.z * settings.cascade_count));
     cell_requests_view = this->cell_requests.view().layers(0, static_cast<u32>(settings.probe_count.z * settings.cascade_count));
 
@@ -636,11 +669,13 @@ void PGIState::recreate_and_clear(daxa::Device& device, PGISettings const & sett
     tg.register_image(probe_info);
     tg.register_image(cell_requests);
     tg.register_buffer(probe_ray_cdf);
+    tg.register_buffer(probe_atlas_allocator);
     tg.clear_image({.view = probe_color_view, .name = "clear pgi color"});
     tg.clear_image({.view = probe_visibility_view, .name = "clear pgi visibility"});
-    tg.clear_image({.view = probe_info_view, .name = "clear pgi info"});
+    tg.clear_image({.view = probe_info_view, .clear_value = std::array{0u, 0u, PGI_PROBE_ATLAS_SLOT_NONE, 0u}, .name = "clear pgi info"});
     tg.clear_image({.view = cell_requests_view, .name = "clear pgi cell requests"});
     tg.clear_buffer({.buffer = probe_ray_cdf, .name = "clear pgi probe ray cdf"});
+    tg.clear_buffer({.buffer = probe_atlas_allocator, .name = "clear pgi probe atlas allocator"});
     tg.submit({});
     tg.complete({});
     tg.execute({});
@@ -675,6 +710,10 @@ void PGIState::cleanup(daxa::Device& device)
     if (!this->probe_ray_cdf.id().is_empty())
     {
         device.destroy_buffer(this->probe_ray_cdf.id());
+    }
+    if (!this->probe_atlas_allocator.id().is_empty())
+    {
+        device.destroy_buffer(this->probe_atlas_allocator.id());
     }
     if (!this->inspect_buffer.id().is_empty())
     {
@@ -730,7 +769,7 @@ auto pgi_create_probe_info_texture(daxa::TaskGraph& tg, PGISettings& settings,  
 {
     return tg.create_task_image({
         .dimensions = 2,
-        .format = daxa::Format::R32G32B32A32_SFLOAT,
+        .format = daxa::Format::R32G32B32A32_UINT,
         .size = {
             static_cast<u32>(settings.probe_count.x),
             static_cast<u32>(settings.probe_count.y),
@@ -789,6 +828,8 @@ auto task_pgi_main(TaskPgiUpdateInfo const & info) -> TaskPGIUpdateOut
                 .probe_info_copy = probe_info_copy,
                 .requests = info.pgi_state.cell_requests_view,
                 .probe_indirections = pgi_indirections,
+                .probe_atlas_allocator = info.pgi_state.probe_atlas_allocator.view(),
+                .probe_ray_cdf = info.pgi_state.probe_ray_cdf.view(),
             })
             .executes(pgi_pre_update_probes_callback, info.render_context, &info.pgi_state));
     daxa::TaskImageView pgi_trace_result = pgi_create_trace_result_texture(info.tg, info.render_context->render_data.pgi_settings, info.pgi_state);
@@ -825,6 +866,7 @@ auto task_pgi_main(TaskPgiUpdateInfo const & info) -> TaskPGIUpdateOut
                 .trace_summary = pgi_trace_summary,
                 .trace_summary_count = pgi_trace_summary_count,
                 .probe_ray_cdf = info.pgi_state.probe_ray_cdf.view(),
+                .probe_info = info.pgi_state.probe_info_view,
             })
             .executes(pgi_trace_integrate_callback, info.render_context, &info.pgi_state));
 
@@ -881,6 +923,12 @@ auto task_pgi_main(TaskPgiUpdateInfo const & info) -> TaskPGIUpdateOut
                 .trace_count = pgi_trace_summary_count,
             })
             .executes(pgi_update_probe_texels_callback, info.render_context, &info.pgi_state));
+    info.tg.add_task(daxa::HeadTask<PGIAtlasMaintenanceH::Info>()
+            .head_views(PGIAtlasMaintenanceH::Info::Views{
+                .globals = info.render_context->tgpu_render_data.view(),
+                .probe_atlas_allocator = info.pgi_state.probe_atlas_allocator.view(),
+            })
+            .executes(pgi_atlas_maintenance_callback, info.render_context, &info.pgi_state));
 
 
     TaskPGIUpdateOut ret = {};

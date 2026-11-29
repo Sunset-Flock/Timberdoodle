@@ -53,54 +53,54 @@
 // Distances in In probe space
 #define PGI_BACKFACE_DIST_SCALE 10.0f
 
+// Probe info texel (R32G32B32A32_UINT):
+// x: offset.x, offset.y (f16)
+// y: offset.z, validity (f16)
+// z: atlas slot (PGI_PROBE_ATLAS_SLOT_NONE = no slot)
+// w: unused
 struct PGIProbeInfo
 {
     float3 offset;
     float validity;
+    uint atlas_slot;
 
     static func null() -> PGIProbeInfo
     {
-        return PGIProbeInfo(float3(0,0,0),0);
+        return PGIProbeInfo(float3(0,0,0), 0, PGI_PROBE_ATLAS_SLOT_NONE);
     }
 
-    static func load(PGISettings settings, PGICascade cascade, Texture2DArray<float4> probe_info_tex, int4 probe_index) -> PGIProbeInfo
+    static func load(PGISettings settings, PGICascade cascade, Texture2DArray<uint4> probe_info_tex, int4 probe_index) -> PGIProbeInfo
     {
         int3 stable_index = pgi_probe_to_stable_index(settings, cascade, probe_index);
-        PGIProbeInfo ret = {};
-        float4 fetch = probe_info_tex[stable_index];
-        ret.offset = fetch.xyz;
-        ret.validity = fetch.w;
-        return ret;
+        return PGIProbeInfo::unpack(probe_info_tex[stable_index]);
     }
 
-    static func load(PGISettings settings, PGICascade cascade, RWTexture2DArray<float4> probe_info_tex, int4 probe_index) -> PGIProbeInfo
+    static func load(PGISettings settings, PGICascade cascade, RWTexture2DArray<uint4> probe_info_tex, int4 probe_index) -> PGIProbeInfo
     {
         int3 stable_index = pgi_probe_to_stable_index(settings, cascade, probe_index);
-        PGIProbeInfo ret = {};
-        float4 fetch = probe_info_tex[stable_index];
-        ret.offset = fetch.xyz;
-        ret.validity = fetch.w;
-        return ret;
+        return PGIProbeInfo::unpack(probe_info_tex[stable_index]);
     }
 
-    static func pack(PGIProbeInfo info) -> uint
+    static func pack(PGIProbeInfo info) -> uint4
     {
-        return 
-            (((reinterpret<uint>((int(clamp(info.offset.x, -2.0f, 2.0f) * 31.0f)))) & 0xFFu) << 0u) | 
-            (((reinterpret<uint>((int(clamp(info.offset.y, -2.0f, 2.0f) * 31.0f)))) & 0xFFu) << 8u) | 
-            (((reinterpret<uint>((int(clamp(info.offset.z, -2.0f, 2.0f) * 31.0f)))) & 0xFFu) << 16u) | 
-            (((reinterpret<uint>((int(clamp(info.validity, 0.0f, 4.0f) * 63.0f)))) & 0xFFu) << 24u);
+        return uint4(
+            f32tof16(info.offset.x) | (f32tof16(info.offset.y) << 16u),
+            f32tof16(info.offset.z) | (f32tof16(info.validity) << 16u),
+            info.atlas_slot,
+            0u
+        );
     }
 
-    static func unpack(uint packed) -> PGIProbeInfo
+    static func unpack(uint4 packed) -> PGIProbeInfo
     {
         PGIProbeInfo ret;
         ret.offset = float3(
-            float(reinterpret<int>((packed >> 0u) & 0xFFu)) * rcp(31.0f),
-            float(reinterpret<int>((packed >> 8u) & 0xFFu)) * rcp(31.0f),
-            float(reinterpret<int>((packed >> 16u) & 0xFFu)) * rcp(31.0f)
+            f16tof32(packed.x & 0xFFFFu),
+            f16tof32(packed.x >> 16u),
+            f16tof32(packed.y & 0xFFFFu)
         );
-        ret.validity = float((packed >> 24u) & 0xFFu) * rcp(63.0f);
+        ret.validity = f16tof32(packed.y >> 16u);
+        ret.atlas_slot = packed.z;
         return ret;
     }
 }
@@ -155,12 +155,23 @@ int3 pgi_probe_to_stable_index(PGISettings settings, PGICascade cascade, int4 pr
 static const bool HAS_BORDER = true;
 static const bool NO_BORDER = false;
 
-// The Texel res for trace, color and depth texture is different. Must pass the corresponding size here.
-int3 pgi_probe_texture_base_offset<let HAS_BORDER: bool>(PGISettings settings, PGICascade cascade, int texel_res, int4 probe_index)
+// Position of an atlas slot in the probe atlas, in probes. The atlas has probe_count.xy probes per layer.
+int3 pgi_probe_atlas_index(PGISettings settings, uint atlas_slot)
 {
-    const int3 stable_index = pgi_probe_to_stable_index(settings, cascade, probe_index);
-    const int2 probe_texture_base_xy = stable_index.xy * (texel_res + (HAS_BORDER ? 2 : 0)) + (HAS_BORDER ? 1 : 0);
-    const int probe_texture_z = stable_index.z;
+    const uint probes_per_layer = uint(settings.probe_count.x * settings.probe_count.y);
+    const uint layer = atlas_slot / probes_per_layer;
+    const uint in_layer = atlas_slot - layer * probes_per_layer;
+    const uint y = in_layer >> settings.probe_count_log2.x;
+    const uint x = in_layer - (y << settings.probe_count_log2.x);
+    return int3(x, y, layer);
+}
+
+// The Texel res for trace, color and depth texture is different. Must pass the corresponding size here.
+int3 pgi_probe_texture_base_offset<let HAS_BORDER: bool>(PGISettings settings, int texel_res, uint atlas_slot)
+{
+    const int3 atlas_index = pgi_probe_atlas_index(settings, atlas_slot);
+    const int2 probe_texture_base_xy = atlas_index.xy * (texel_res + (HAS_BORDER ? 2 : 0)) + (HAS_BORDER ? 1 : 0);
+    const int probe_texture_z = atlas_index.z;
 
     const int3 probe_texture_index = int3(probe_texture_base_xy, probe_texture_z);
     return probe_texture_index;
@@ -187,7 +198,7 @@ float2 pgi_probe_trace_noise(int4 probe_index, int frame_index)
 // ===== Probe ray guiding =====
 // The probe ray cdf is the inclusive prefix sum over the radiance luma weight of every probe texel (row major), normalized to PGI_RAY_CDF_ONE.
 // The last texel of a probe always holds PGI_RAY_CDF_ONE, the weight of texel i is cdf[i] - cdf[i-1].
-// It is a flat buffer: texel_count consecutive values per probe, in stable probe order. A probe that was never written holds 0.
+// It is a flat buffer: texel_count consecutive values per atlas slot. A slot that was never written (or was just allocated) holds 0 in its last texel.
 //
 // The R rays of a probe sample the cdf systematically: ray r has the position r * ONE + offset (offset in [0, ONE), random per probe and frame)
 // and lands in the first texel t with cdf[t] * R > position. Rays are sorted by texel, texel t owns the rays [start(t), start(t+1)).
@@ -201,10 +212,10 @@ func pgi_ray_guiding_active(PGISettings settings) -> bool
     return settings.probe_ray_guiding != 0 && settings.probe_trace_resolution == settings.probe_color_resolution;
 }
 
-func pgi_probe_stable_linear_index(PGISettings settings, PGICascade cascade, int4 probe_index) -> uint
+// The cdf of a probe: texel_count consecutive values per atlas slot.
+func pgi_probe_ray_cdf(PGISettings settings, uint* cdf_buffer, uint atlas_slot) -> uint*
 {
-    int3 stable_index = pgi_probe_to_stable_index(settings, cascade, probe_index);
-    return uint((stable_index.z * settings.probe_count.y + stable_index.y) * settings.probe_count.x + stable_index.x);
+    return cdf_buffer + atlas_slot * uint(settings.probe_color_resolution * settings.probe_color_resolution);
 }
 
 // The systematic sampling offset of a probe in this frame.
@@ -251,7 +262,7 @@ func pgi_ray_cdf_texel_of_ray(uint* cdf, bool cdf_valid, int texel_count, uint r
 // The octahedral uv a probe ray is shot at: without guiding the ray of trace texel (x, y) is shot at the texel (x, y) with the probe noise offset,
 // with guiding the ray lands in the texel the cdf chooses and is offset inside it (the rays of a texel are spread by a low discrepancy sequence).
 // cdf_buffer = the whole probe ray cdf buffer. With guiding the buffer must hold the cdf the trace of this frame used.
-func pgi_probe_ray_uv(PGISettings settings, PGICascade cascade, uint* cdf_buffer, int4 probe_index, uint frame_index, uint ray_index) -> float2
+func pgi_probe_ray_uv(PGISettings settings, uint* cdf_buffer, uint atlas_slot, int4 probe_index, uint frame_index, uint ray_index) -> float2
 {
     let trace_res = settings.probe_trace_resolution;
     let noise = pgi_probe_trace_noise(probe_index, int(frame_index));
@@ -262,7 +273,7 @@ func pgi_probe_ray_uv(PGISettings settings, PGICascade cascade, uint* cdf_buffer
     {
         let texel_res = settings.probe_color_resolution;
         let texel_count = texel_res * texel_res;
-        uint* cdf = cdf_buffer + pgi_probe_stable_linear_index(settings, cascade, probe_index) * uint(texel_count);
+        uint* cdf = pgi_probe_ray_cdf(settings, cdf_buffer, atlas_slot);
         // A probe without a cdf (never written) is traced with the uniform cdf.
         {
             let cdf_valid = cdf[texel_count - 1] == PGI_RAY_CDF_ONE;
@@ -286,7 +297,7 @@ func pgi_sample_probe_color(
     PGISettings settings,
     float3 direction,
     Texture2DArray<float4> probes,
-    int3 stable_index,
+    int3 atlas_index,
     bool color_filter_nearest = false) -> float4
 {
     const float2 probe_octa_uv = map_octahedral(direction);
@@ -294,17 +305,17 @@ func pgi_sample_probe_color(
     const float probe_res = float(settings.probe_color_resolution);
     const float inv_border_probe_res = settings.irradiance_resolution_w_border_rcp;
     const float probe_uv_to_border_uv = probe_res * inv_border_probe_res;
-    const float2 base_uv = stable_index.xy * inv_probe_cnt;
+    const float2 base_uv = atlas_index.xy * inv_probe_cnt;
     const float2 uv = base_uv + (probe_octa_uv * probe_uv_to_border_uv + inv_border_probe_res) * inv_probe_cnt;
 
     float4 sample = float4(0.0f, 0.0f, 0.0f, 0.0f);
     if (color_filter_nearest)
     {
-        sample = probes.SampleLevel(globals.samplers.nearest_clamp.get(), float3(uv, stable_index.z), 0);
+        sample = probes.SampleLevel(globals.samplers.nearest_clamp.get(), float3(uv, atlas_index.z), 0);
     }
     else
     {
-        sample = probes.SampleLevel(globals.samplers.linear_clamp.get(), float3(uv, stable_index.z), 0);
+        sample = probes.SampleLevel(globals.samplers.linear_clamp.get(), float3(uv, atlas_index.z), 0);
     }
     return sample;
 }
@@ -314,17 +325,17 @@ func pgi_sample_probe_visibility(
     PGISettings settings,
     float3 shading_normal,
     Texture2DArray<float2> probe_visibility,
-    int3 stable_index) -> float2 // returns visibility (x) and certainty (y)
+    int3 atlas_index) -> float2 // returns visibility (x) and certainty (y)
 {
     const float2 probe_octa_uv = map_octahedral(shading_normal);
     const float2 inv_probe_cnt = settings.probe_count_rcp.xy;
     const float probe_res = float(settings.probe_visibility_resolution);
     const float inv_border_probe_res = settings.visibility_resolution_w_border_rcp;
     const float probe_uv_to_border_uv = probe_res * inv_border_probe_res;
-    const float2 base_uv = stable_index.xy * inv_probe_cnt;
+    const float2 base_uv = atlas_index.xy * inv_probe_cnt;
     const float2 uv = base_uv + (probe_octa_uv * probe_uv_to_border_uv + inv_border_probe_res) * inv_probe_cnt;
 
-    const float2 sample = probe_visibility.SampleLevel(globals.samplers.linear_clamp.get(), float3(uv, stable_index.z), 0);
+    const float2 sample = probe_visibility.SampleLevel(globals.samplers.linear_clamp.get(), float3(uv, atlas_index.z), 0);
     return sample;
 }
 
@@ -468,7 +479,7 @@ func pgi_sample_probe_volume(
     float3 offset_direction, // usually best to use face or geometry normal here.
     Texture2DArray<float4> probes,
     Texture2DArray<float2> probe_visibility,
-    Texture2DArray<float4> probe_infos,
+    Texture2DArray<uint4> probe_infos,
     RWTexture2DArray<uint> probe_requests) -> float3
 {
     PGISettings reg_settings = *settings;
@@ -538,7 +549,7 @@ func pgi_sample_probe_volume_cascade(
     float3 offset_direction,
     Texture2DArray<float4> probes,
     Texture2DArray<float2> probe_visibility,
-    Texture2DArray<float4> probe_infos,
+    Texture2DArray<uint4> probe_infos,
     RWTexture2DArray<uint> probe_requests,
     int cascade,
 ) -> float4 {
@@ -567,13 +578,14 @@ func pgi_sample_probe_volume_cascade(
         const int y = int((probe >> 1u) & 0x1u);
         const int z = int((probe >> 2u) & 0x1u);
         const int4 probe_index = int4(clamp(base_probe + int3(x,y,z), int3(0,0,0), reg_settings.probe_count), cascade);
-        const int3 stable_index = pgi_probe_to_stable_index(reg_settings, reg_cascade, probe_index);
 
+        PGIProbeInfo probe_info = PGIProbeInfo::load(reg_settings, reg_cascade, probe_infos, probe_index);
+        // Probes without an atlas slot have no texels.
+        if (probe_info.atlas_slot != PGI_PROBE_ATLAS_SLOT_NONE)
         {
+            const int3 atlas_index = pgi_probe_atlas_index(reg_settings, probe_info.atlas_slot);
             float probe_weight = 1.0f;
 
-            PGIProbeInfo probe_info = PGIProbeInfo::load(reg_settings, reg_cascade, probe_infos, probe_index);
-            //PGIProbeInfo probe_info = PGIProbeInfo::unpack(packed_probe_infos[probe]); // PGIProbeInfo::load(settings, probe_infos, probe_index);
             if (info.sample_mode != PGI_SAMPLE_MODE_RADIANCE && probe_info.validity < 0.5f)
             {
                 probe_weight = 0.0f;
@@ -621,7 +633,7 @@ func pgi_sample_probe_volume_cascade(
                     reg_settings,
                     -visibility_to_probe_direction,
                     probe_visibility,
-                    stable_index
+                    atlas_index
                 );
 
                 average_distance = max(visibility.x, 0.0f); // Can contain negative values (back face disabling)
@@ -702,11 +714,11 @@ func pgi_sample_probe_volume_cascade(
                 debug_draw_circle(globals.debug, sample_pos_offset);
             }
 
-            int3 color_sample_stable_index = stable_index;
+            int3 color_sample_atlas_index = atlas_index;
             // Raw radiance is stored in later layers
             if (info.sample_mode == PGI_SAMPLE_MODE_RADIANCE)
             {
-                color_sample_stable_index.z += reg_settings.cascade_count * reg_settings.probe_count.z;
+                color_sample_atlas_index.z += reg_settings.probe_atlas_layers;
             }
 
             float3 color_sample_direction = sample_normal;
@@ -720,7 +732,7 @@ func pgi_sample_probe_volume_cascade(
                 reg_settings,
                 color_sample_direction,
                 probes,
-                color_sample_stable_index,
+                color_sample_atlas_index,
                 info.color_filter_nearest
             ).rgb;
 
