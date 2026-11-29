@@ -11,6 +11,7 @@
 #include "../../../timberdoodle.hpp"
 #include "../../../programmed_move.hpp"
 #include "../../../shader_shared/readback.inl"
+#include "../../graphics_quality.hpp"
 #include "rt_lab_settings.inl"
 #include "rt_lab_measure_layout.inl"
 #include "rt_lab_analysis.hpp"
@@ -265,7 +266,7 @@ struct RtLabState
     i32 collect_countdown = 0;
     bool camera_locked = false;        // read by the application, skips camera input
     i32 saved_lab_enabled = 0;
-    i32 saved_rtgi_enabled = 0;
+    DiffuseGIQuality saved_diffuse_gi = DiffuseGIQuality::RAYTRACED;
     RtLabMeasurement measurement = {}; // running / latest test
     // Per frame passes (rt_lab_frame_update): measurement row the store pass writes (~0u = none), capture target
     // (RT_LAB_CAPTURE_*), step the analysis pass compares (~0u = none / static reference).

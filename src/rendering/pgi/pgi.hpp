@@ -38,6 +38,7 @@ struct PGIState
     void initialize(daxa::Device& device);
     void recreate_and_clear(daxa::Device& device, PGISettings const & settings);
     void cleanup(daxa::Device& device);
+    void destroy_probe_resources(daxa::Device& device);
 };
 
 #include "../scene_renderer_context.hpp"

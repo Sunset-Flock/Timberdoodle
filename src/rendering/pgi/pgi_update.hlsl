@@ -89,75 +89,64 @@ func pgi_update_thread_to_probe_texel(
     return indirect_index < probe_update_count;
 }
 
-func entry_update_probe_color(
-    uint flat_thread,
-)
+// Firefly filter: scales a trace texel down that is much brighter than the irradiance of the texel it updates.
+func pgi_firefly_filter(PGISettings settings, float3 sample, float3 reference_irradiance) -> float3
+{
+    if (!settings.probe_firefly_filter)
+    {
+        return sample;
+    }
+    const float firely_clamp_threshold_ratio = 32.0f;
+    const float relative_radiance_difference = abs_radiance(sample) / ( 0.0001f + abs_radiance(reference_irradiance) );
+    return sample * min(1.0f, firely_clamp_threshold_ratio / relative_radiance_difference);
+}
+
+// The texel update is ONE pipeline run as two dispatches (push.update_irradiance), separated by a barrier. On NVIDIA passes of different pipelines
+// do not overlap, the same pipeline does.
+// 1. irradiance texels (probe_irradiance_resolution)
+// 2. radiance, then visibility texels (probe_resolution): both are the grid of the trace texels, each texel takes the one trace texel at its position.
+// Hysteresis: the irradiance update blurs last frame's hysteresis from the radiance .a (not written in phase 1) and writes the new one into the
+// irradiance .a, phase 2 copies the hysteresis of the irradiance texel into the radiance .a for the next frame.
+func pgi_update_probe_irradiance(uint flat_thread)
 {
     let push = update_probe_texels_push;
     PGISettings* settings = &push.attach.globals.pgi_settings;
     PGISettings reg_settings = *settings;
-    const int probe_texel_res = settings.probe_color_resolution;
+    const int probe_texel_res = reg_settings.probe_irradiance_resolution;
 
     uint indirect_index = {};
-    int4 probe_index = {};
     int2 probe_texel = {};
-    {
-        let is_valid = pgi_update_thread_to_probe_texel(flat_thread, reg_settings.probe_color_resolution, push.attach.probe_indirections.probe_update_count, indirect_index, probe_texel);
-        if (!is_valid)
-        {
-            return;
-        }
-        uint indirect_package = ((uint*)(push.attach.probe_indirections + 1))[indirect_index];
-        probe_index = pgi_unpack_indirect_probe(indirect_package);
-    }
-    PGICascade reg_cascade = settings->cascades[probe_index.w];
-    
-    const uint frame_index = push.attach.globals.frame_index;
-    if (any(greaterThanEqual(probe_index.xyz, reg_settings.probe_count)))
+    if (!pgi_update_thread_to_probe_texel(flat_thread, probe_texel_res, push.attach.probe_indirections.probe_update_count, indirect_index, probe_texel))
     {
         return;
     }
+    int4 probe_index = pgi_unpack_indirect_probe(((uint*)(push.attach.probe_indirections + 1))[indirect_index]);
+    PGICascade reg_cascade = settings->cascades[probe_index.w];
+    const uint frame_index = push.attach.globals.frame_index;
 
-    GPU_ASSERT_COMPARE_INT(probe_texel.x, >=, 0);
-    GPU_ASSERT_COMPARE_INT(probe_texel.x, <, reg_settings.probe_color_resolution);
-    GPU_ASSERT_COMPARE_INT(probe_texel.y, >=, 0);
-    GPU_ASSERT_COMPARE_INT(probe_texel.y, <, reg_settings.probe_color_resolution);
-    
     PGIProbeInfo probe_info = PGIProbeInfo::load(reg_settings, reg_cascade, push.attach.probe_info.get(), probe_index);
-    float3 probe_position = pgi_probe_index_to_worldspace(reg_settings, reg_cascade, probe_info, probe_index);
-    float2 probe_texel_uv = (float2(probe_texel) + 0.5f) * rcp(probe_texel_res);
-    float3 probe_texel_normal = pgi_probe_uv_to_probe_normal(probe_texel_uv);
-    float2 probe_texel_min_uv = (float2(probe_texel)) * rcp(probe_texel_res);
-    float2 probe_texel_max_uv = (float2(probe_texel) + 1.0f) * rcp(probe_texel_res);
+    float3 probe_position = pgi_probe_index_to_worldspace(reg_cascade, probe_info, probe_index);
+    float3 probe_texel_normal = pgi_probe_uv_to_probe_normal((float2(probe_texel) + 0.5f) * rcp(probe_texel_res));
 
-    int3 probe_texture_base_index = pgi_probe_texture_base_offset<HAS_BORDER>(reg_settings, probe_texel_res, probe_info.atlas_slot);
-    int3 probe_texture_index = probe_texture_base_index + int3(probe_texel, 0);
+    RWTexture2DArray<float4> color_tex = push.attach.probe_color.get();
+    int3 probe_texture_base_index = pgi_probe_texture_base_offset(reg_settings, probe_info.atlas_slot);
+    int3 radiance_base_index = probe_texture_base_index + int3(0, 0, reg_settings.probe_atlas_layers);
 
-    int s = reg_settings.probe_trace_resolution;
-
-    float4 cosine_convoluted_trace_result = float4(0.0f,0.0f,0.0f, 0.0f);
+    int s = reg_settings.probe_resolution;
+    float3 cosine_convoluted_trace_result = float3(0.0f, 0.0f, 0.0f);
     uint3 trace_result_texture_base_index = uint3(pgi_indirect_index_to_trace_tex_offset(reg_settings, indirect_index), 0);
     float2 trace_texel_noise = pgi_probe_trace_noise(probe_index, frame_index); // used to reconstruct directions used for traces.
     float acc_weight = 0.0f;
     float rcp_s = rcp(s);
     Texture2DArray<float4> trace_result_tex = push.attach.trace_result.get();
 
-    float4 prev_frame_texel = push.attach.probe_color.get()[probe_texture_index];
+    float4 prev_frame_texel = color_tex[probe_texture_base_index + int3(probe_texel, 0)];
     float3 prev_frame_irradiance = prev_frame_texel.rgb;
     // The hysteresis of a texel is the cosine convolved hysteresis of the last frame (the same cosine lobe the irradiance is convolved with),
-    // not the texel's own value.
-    // KNOWN RACE (kept on purpose): the neighbors are read from the probe color image that this pass also writes, so a neighbor texel may already hold its NEW value of
-    // this frame. Which ones depends on the thread order of the GPU: the result is nondeterministic and not reproducible between frames.
-    // The hysteresis RISES by at most 0.1 per update but can DROP by much more (a large relative difference takes it from 0.95 to 0 in one update), so the jitter is not
-    // always small: it changes the blend weight of the texel (0.95 vs 0.9 doubles its update speed).
-    // Clean fix if it ever matters: compute this blur in the trace integrate pass (it runs before the color update and writes nothing to the probe color image)
-    // into a small transient image with the layout of the trace summary, and read that here.
-    RWTexture2DArray<float4> prev_hysteresis_tex = push.attach.probe_color.get();
+    // not the texel's own value. Last frame's hysteresis is read from the radiance .a (one value per trace texel), which this phase does not write.
     float hysteresis_blur_sum = 0.0f;
     float hysteresis_blur_weight = 0.0f;
 
-    float3 radiance = float3(0.0f,0.0f,0.0f);
-    float radiance_weight = 0.0f;
     // A weighted (front facing, cos > 0) texel exists: the new irradiance stands for data, if none of them got a ray the old value is kept.
     bool irradiance_has_weighted_texel = false;
     Texture2DArray<uint> trace_count_tex = push.attach.trace_count.get();
@@ -167,56 +156,25 @@ func entry_update_probe_color(
         float2 trace_tex_uv = (float2(x,y) + trace_texel_noise) * rcp_s;
         float3 trace_direction = pgi_probe_uv_to_probe_normal(trace_tex_uv); // Trace direction is identical to the one used in tracer.
         float cos_weight = max(0.0f, dot(trace_direction, probe_texel_normal));
-        {
-            // Hysteresis of the probe texel the trace direction falls into, same cosine weight as the irradiance.
-            const int2 hysteresis_texel = clamp(int2(trace_tex_uv * float(probe_texel_res)), int2(0, 0), int2(probe_texel_res - 1, probe_texel_res - 1));
-            hysteresis_blur_sum += cos_weight * prev_hysteresis_tex[probe_texture_base_index + int3(hysteresis_texel, 0)].a;
-            hysteresis_blur_weight += cos_weight;
-        }
+        hysteresis_blur_sum += cos_weight * color_tex[radiance_base_index + int3(x, y, 0)].a;
+        hysteresis_blur_weight += cos_weight;
         int3 sample_texture_index = trace_result_texture_base_index + int3(x,y,0);
         // Number of valid rays integrated into this trace texel, 0 = no data.
         const uint packed_count = trace_count_tex[sample_texture_index];
-        const float ray_count = float(packed_count & 0xFFFFu);
-        const bool has_rays = ray_count > 0.0f;
+        const bool has_rays = (packed_count & 0xFFFFu) != 0u;
         // Horvitz-Thompson: a covered texel stands for 1 / coverage probability texels (the ones that got no ray are not seen).
         const float inverse_coverage = has_rays ? 65535.0f * rcp(float(max(packed_count >> 16u, 1u))) : 0.0f;
         // If statement on cos weight would REDUCE PERFORMANCE. Reads in branches lead to poor latency hiding due to long scoreboard stalls.
+        float4 sample = trace_result_tex[sample_texture_index].rgba;
+        const bool backface_hit = sample.a < 0.0f;
+        if (!backface_hit)
         {
-            float4 sample = trace_result_tex[sample_texture_index].rgba;
-
-            // Firefly filter
-            if (true) 
-            {
-                const float firely_clamp_threshold_ratio = 32.0f;
-                const float relative_radiance_difference = abs_radiance(sample.rgb) / ( 0.0001f + abs_radiance(prev_frame_irradiance) );
-                const float supression_factor = min(1.0f, firely_clamp_threshold_ratio / relative_radiance_difference );
-                sample.rgb *= supression_factor;
-            }
-
-            const bool backface_hit = sample.a < 0.0f;
-            if (!backface_hit)
-            {
-                // Texels without rays carry no data, they are left out of the estimate.
-                const float sample_weight = cos_weight * inverse_coverage;
-                cosine_convoluted_trace_result += sample * sample_weight;
-                acc_weight += sample_weight;
-                irradiance_has_weighted_texel = irradiance_has_weighted_texel || cos_weight > 0.0f;
-            }
-
-            const bool trace_within_probe_texel = all(trace_tex_uv >= probe_texel_min_uv && trace_tex_uv <= probe_texel_max_uv);
-            if (trace_within_probe_texel)
-            {
-                radiance += has_rays ? sample.rgb : float3(0.0f, 0.0f, 0.0f);
-                radiance_weight += has_rays ? 1.0f : 0.0f;
-            }
+            // Texels without rays carry no data, they are left out of the estimate.
+            const float sample_weight = cos_weight * inverse_coverage;
+            cosine_convoluted_trace_result += pgi_firefly_filter(reg_settings, sample.rgb, prev_frame_irradiance) * sample_weight;
+            acc_weight += sample_weight;
+            irradiance_has_weighted_texel = irradiance_has_weighted_texel || cos_weight > 0.0f;
         }
-
-    }
-
-    // Without any valid ray inside the texel the radiance is not updated.
-    if (radiance_weight > 0.0f)
-    {
-        radiance *= rcp(radiance_weight);
     }
 
     // If we have 0 weight we have no samples to blend so we dont blend at all.
@@ -227,14 +185,10 @@ func entry_update_probe_color(
         cosine_convoluted_trace_result *= rcp(2.0f * acc_weight);
     }
 
-    float3 new_irradiance = cosine_convoluted_trace_result.rgb;
+    float3 new_irradiance = cosine_convoluted_trace_result;
 
     // Automatic Hysteresis
-    float hysteresis = prev_frame_texel.a;
-    if (hysteresis_blur_weight > 0.0f)
-    {
-        hysteresis = hysteresis_blur_sum * rcp(hysteresis_blur_weight);
-    }
+    float hysteresis = hysteresis_blur_weight > 0.0f ? hysteresis_blur_sum * rcp(hysteresis_blur_weight) : prev_frame_texel.a;
     {
         const float HYSTERESIS_UPDATE_RATE = 0.1f;
         const float HYSTERESIS_MIN_RELATIVE_CHANGE = 1.5f;
@@ -255,22 +209,23 @@ func entry_update_probe_color(
     {
         if (probe_index.w + 1 < reg_settings.cascade_count)
         {
-            int4 higher_cascade_probe = ((probe_index.xyz - int3(reg_settings.probe_count/2)/2 + reg_settings.probe_count/2), probe_index.w + 1);
-            
-            PGIProbeInfo higher_probe_info = PGIProbeInfo::load(reg_settings, reg_cascade, push.attach.probe_info.get(), higher_cascade_probe);
+            // The probe of the higher cascade closest to this probe. Both windows are centered on the camera but snap to their own spacing,
+            // so the mapping goes through the world space position.
+            PGICascade higher_cascade = settings->cascades[probe_index.w + 1];
+            int4 higher_cascade_probe = int4(int3(round(pgi_grid_coord_of_position(higher_cascade, probe_position))), probe_index.w + 1);
+            higher_cascade_probe.xyz = clamp(higher_cascade_probe.xyz, int3(0,0,0), reg_settings.probe_count - 1);
+
+            PGIProbeInfo higher_probe_info = PGIProbeInfo::load(reg_settings, higher_cascade, push.attach.probe_info.get(), higher_cascade_probe);
 
             if (higher_probe_info.validity > 1.0f && higher_probe_info.atlas_slot != PGI_PROBE_ATLAS_SLOT_NONE)
             {
-                int3 higher_cascade_probe_texture_base_index = pgi_probe_texture_base_offset<HAS_BORDER>(reg_settings, probe_texel_res, higher_probe_info.atlas_slot);
-                int3 higher_cascade_probe_texture_index = higher_cascade_probe_texture_base_index + int3(probe_texel, 0);
-                float3 higher_probe_irrad = push.attach.probe_color.get()[higher_cascade_probe_texture_index].rgb;
-                new_irradiance = higher_probe_irrad;
+                new_irradiance = color_tex[pgi_probe_texture_base_offset(reg_settings, higher_probe_info.atlas_slot) + int3(probe_texel, 0)].rgb;
             }
         }
         blend = 0.0f;
         hysteresis = 0.5f;
     }
-    
+
     // Perceptual lerp helps with blending to dark values
     // Fresh probes take the new (or higher cascade) value completely. Otherwise the old value is kept when weighted texels exist but none of them got a ray.
     const bool fresh_probe = probe_info.validity < 0.5f;
@@ -278,183 +233,63 @@ func entry_update_probe_color(
     new_irradiance = perceptual_lerp3(new_irradiance, prev_frame_irradiance, (fresh_probe || !irradiance_no_data) ? blend : 1.0f);
     new_irradiance = max(new_irradiance, float3(0,0,0)); // remove nans, what can i say...
 
-    // Perceptual lerp helps with blending to dark values
-    const float radiance_blend = fresh_probe ? 0.0f : (radiance_weight > 0.0f ? 0.75f * hysteresis : 1.0f);
-    const float3 prev_exact_radiance = push.attach.probe_color.get()[probe_texture_index + int3(0, 0, reg_settings.probe_atlas_layers)].rgb;
-    float3 new_radiance = perceptual_lerp3(radiance, prev_exact_radiance, radiance_blend);
-    new_radiance = max(new_radiance, float3(0,0,0)); // remove nans, what can i say...
-
-    write_probe_texel_with_border(push.attach.probe_color.get(), reg_settings.probe_color_resolution, probe_texture_base_index, probe_texel, float4(new_irradiance, hysteresis));
-    write_probe_texel_with_border(push.attach.probe_color.get(), reg_settings.probe_color_resolution, probe_texture_base_index, probe_texel, float4(new_radiance, 1.0f), reg_settings.probe_atlas_layers);
+    write_probe_texel_with_border(color_tex, probe_texel_res, probe_texture_base_index, probe_texel, float4(new_irradiance, hysteresis));
 }
 
-func entry_update_probe_visibility(
-    uint flat_thread,
-)
+func pgi_update_probe_radiance_and_visibility(uint flat_thread)
 {
     let push = update_probe_texels_push;
     PGISettings* settings = &push.attach.globals.pgi_settings;
     PGISettings reg_settings = *settings;
-    let probe_texel_res = reg_settings.probe_visibility_resolution;
+    let probe_texel_res = reg_settings.probe_resolution;
 
     uint indirect_index = {};
-    int4 probe_index = {};
     int2 probe_texel = {};
-    {
-        let is_valid = pgi_update_thread_to_probe_texel(flat_thread, reg_settings.probe_visibility_resolution, push.attach.probe_indirections.probe_update_count, indirect_index, probe_texel);
-        if (!is_valid)
-        {
-            return;
-        }
-        uint indirect_package = ((uint*)(push.attach.probe_indirections + 1))[indirect_index];
-        probe_index = pgi_unpack_indirect_probe(indirect_package);
-    }
-    PGICascade reg_cascade = settings->cascades[probe_index.w];
-
-    uint frame_index = push.attach.globals.frame_index;
-
-    if (any(greaterThanEqual(probe_index.xyz, reg_settings.probe_count)))
+    if (!pgi_update_thread_to_probe_texel(flat_thread, probe_texel_res, push.attach.probe_indirections.probe_update_count, indirect_index, probe_texel))
     {
         return;
     }
-    
+    int4 probe_index = pgi_unpack_indirect_probe(((uint*)(push.attach.probe_indirections + 1))[indirect_index]);
+    PGICascade reg_cascade = settings->cascades[probe_index.w];
+
     PGIProbeInfo probe_info = PGIProbeInfo::load(reg_settings, reg_cascade, push.attach.probe_info.get(), probe_index);
-    float3 probe_position = pgi_probe_index_to_worldspace(reg_settings, reg_cascade, probe_info, probe_index);
-    float2 probe_texel_min_uv = (float2(probe_texel)) * rcp(probe_texel_res);
-    float2 probe_texel_max_uv = (float2(probe_texel) + 1.0f) * rcp(probe_texel_res);
-    float2 probe_texel_uv = (float2(probe_texel) + 0.5f) * rcp(probe_texel_res);
-    float3 probe_texel_normal = pgi_probe_uv_to_probe_normal((probe_texel_max_uv + probe_texel_min_uv) * 0.5f);
-
-    int3 probe_texture_base_index = pgi_probe_texture_base_offset<HAS_BORDER>(reg_settings, probe_texel_res, probe_info.atlas_slot);
-    
+    const bool fresh_probe = probe_info.validity < 0.5f;
+    int3 probe_texture_base_index = pgi_probe_texture_base_offset(reg_settings, probe_info.atlas_slot);
     int3 probe_texture_index = probe_texture_base_index + int3(probe_texel, 0);
+    int3 radiance_base_index = probe_texture_base_index + int3(0, 0, reg_settings.probe_atlas_layers);
 
-    float2 relevant_trace_blend = float2(0.0f, 0.0f);
-    int valid_trace_count = 0;
-    uint3 trace_result_texture_base_index = uint3(pgi_indirect_index_to_trace_tex_offset(reg_settings, indirect_index), 0);
-    float2 trace_texel_noise = pgi_probe_trace_noise(probe_index, frame_index); // used to reconstruct directions used for traces.
-    const float max_depth = reg_cascade.max_visibility_distance;
-    float2 prev_frame_visibility = push.attach.probe_visibility.get()[probe_texture_index];
-    float acc_cos_weights = {};
-    Texture2DArray<uint> trace_count_tex = push.attach.trace_count.get();
-    int s = reg_settings.probe_trace_resolution;
-    float rcp_s = rcp(s) * 0.999999f; // The multiplication with 0.999999f ensures that the calculated uv never reaches 1.0f.
+    // The trace texel of this texel.
+    int3 trace_texture_index = int3(pgi_indirect_index_to_trace_tex_offset(reg_settings, indirect_index), 0) + int3(probe_texel, 0);
+    const bool has_rays = (push.attach.trace_count.get()[trace_texture_index] & 0xFFFFu) != 0u;
+    const float4 trace = push.attach.trace_result.get()[trace_texture_index];
 
-    static const float COS_POWER = 25.0f;
-    static const float MIN_ACCEPTED_POWER_COS = 0.001f;
-    // Based on the COS_POWER and the MIN_ACCEPTED_COS_POWER, we can calculate the largest accepted cos value.
-    static const float MIN_ACCEPTED_COS = acos(pow(MIN_ACCEPTED_POWER_COS, 1.0f / COS_POWER));
-
-    Texture2DArray<float4> trace_result_tex = push.attach.trace_result.get();
-
-    const float rcp_texel_size = rcp(float(reg_settings.probe_visibility_resolution));
-
-    // At 0.15 RADIANS, the power cos weight becomes 0.01.
-    // This calculation assumes the least distortion and the highest local texel resolution of an octahedral mapped sphere.
-    // At 0.15 * 2 = 0.3 as a RADIANS range to sample trace texels
-    // Roughly this means we sample a 0.3 x 0.3 uv area of the trace texels
-    static const float RELEVANT_RANGE = 0.3; // from 0 - 1
-    const int relevant_texel_range = int(ceil(float(reg_settings.probe_trace_resolution) * RELEVANT_RANGE));
-
-    const float2 probe_trace_uv_min = probe_texel_uv - float2(RELEVANT_RANGE,RELEVANT_RANGE) * 0.5f;
-    const int2 probe_trace_index_min = int2(floor(probe_trace_uv_min * reg_settings.probe_trace_resolution));
-
-#if PGI_SHARP_DEPTH && false
+    // Radiance. The hysteresis is the one of the irradiance texel the texel lies in (written by phase 1).
+    RWTexture2DArray<float4> color_tex = push.attach.probe_color.get();
+    let irradiance_texel = int2((float2(probe_texel) + 0.5f) * float(reg_settings.probe_irradiance_resolution) * rcp(float(probe_texel_res)));
+    const float4 irradiance = color_tex[probe_texture_base_index + int3(irradiance_texel, 0)];
+    const float hysteresis = irradiance.a;
     {
-        int3 sample_texture_index = trace_result_texture_base_index + int3(probe_texel,0);
-        float trace_depth = trace_result_tex[sample_texture_index].a;
-        bool is_backface = trace_depth < 0.0f;
-
-        trace_depth = abs(trace_depth);
-        trace_depth = min(trace_depth, max_depth);
-        if (is_backface) // Backface probe killer.
-        { 
-            relevant_trace_blend.x += -trace_depth * PGI_BACKFACE_DIST_SCALE;
-            relevant_trace_blend.y += 0.0f;
-            acc_cos_weights += PGI_BACKFACE_DIST_SCALE;
-        }
-        else
-        {
-            relevant_trace_blend.x += trace_depth;
-            // Smooth out hard contacts. Its always better to have a minimum difference to the average.
-            const float DIFF_TO_AVERAGE_BIAS = 0.01f;
-            float difference_to_average = abs(max(0.0f, prev_frame_visibility.x) - trace_depth) + DIFF_TO_AVERAGE_BIAS * max_depth;
-            relevant_trace_blend.y += square(difference_to_average);
-            acc_cos_weights += 1.0f;
-        }
-        valid_trace_count = 1;
+        // Perceptual lerp helps with blending to dark values. Without a ray the radiance is not updated.
+        const float radiance_blend = fresh_probe ? 0.0f : (has_rays ? 0.75f * hysteresis : 1.0f);
+        const float3 prev_exact_radiance = color_tex[radiance_base_index + int3(probe_texel, 0)].rgb;
+        float3 new_radiance = perceptual_lerp3(pgi_firefly_filter(reg_settings, trace.rgb, irradiance.rgb), prev_exact_radiance, radiance_blend);
+        new_radiance = max(new_radiance, float3(0,0,0)); // remove nans, what can i say...
+        write_probe_texel_with_border(color_tex, probe_texel_res, radiance_base_index, probe_texel, float4(new_radiance, hysteresis));
     }
-#else
-    for (int y = 0; y < relevant_texel_range; ++y)
-    for (int x = 0; x < relevant_texel_range; ++x)
+
+    // Visibility: mean ray distance (negative = backface hit, the backface probe killer) and the squared difference to the last mean.
+    // Trace texels without a valid ray have no data, the texel is not updated.
+    if (has_rays)
     {
-        int2 probe_trace_tex_index = (int2(x,y) + probe_trace_index_min);
-        probe_trace_tex_index = octahedral_texel_wrap(probe_trace_tex_index, reg_settings.probe_trace_resolution);
-        float2 trace_tex_uv = (probe_trace_tex_index + trace_texel_noise) * rcp_s;
-        float3 trace_direction = pgi_probe_uv_to_probe_normal(trace_tex_uv); // Trace direction is identical to the one used in tracer.
-        float cos_weight = (dot(trace_direction, probe_texel_normal));        
-        int3 sample_texture_index = trace_result_texture_base_index + int3(probe_trace_tex_index,0);
-        float power_cos_weight = pow(cos_weight, COS_POWER);
-        // If statement on cos weight would REDUCE PERFORMANCE. Reads in branches lead to poor latency hiding due to long scoreboard stalls.
-        {
-            #if PGI_SHARP_DEPTH
-            const bool trace_within_probe_texel = all(trace_tex_uv >= probe_texel_min_uv && trace_tex_uv <= probe_texel_max_uv);
-            if (!trace_within_probe_texel)
-            {
-                continue;
-            }
-            #endif
-
-            // Trace texels without a valid ray have no data, they are skipped.
-            if ((trace_count_tex[sample_texture_index] & 0xFFFFu) == 0u)
-            {
-                continue;
-            }
-
-            float trace_depth = trace_result_tex[sample_texture_index].a;
-            bool is_backface = trace_depth < 0.0f;
-
-            trace_depth = abs(trace_depth);
-            trace_depth = min(trace_depth, max_depth);
-            {
-                if (is_backface) // Backface probe killer.
-                {
-                    relevant_trace_blend.x += -trace_depth * cos_weight * PGI_BACKFACE_DIST_SCALE;
-                    relevant_trace_blend.y += 0.0f;
-                    acc_cos_weights += cos_weight * PGI_BACKFACE_DIST_SCALE;
-                }
-                else
-                {
-                    relevant_trace_blend.x += trace_depth * power_cos_weight;
-                    // Smooth out hard contacts. Its always better to have a minimum difference to the average.
-                    const float DIFF_TO_AVERAGE_BIAS = 0.01f;
-                    float difference_to_average = abs(max(0.0f, prev_frame_visibility.x) - trace_depth) + DIFF_TO_AVERAGE_BIAS * max_depth;
-                    relevant_trace_blend.y += square(difference_to_average) * power_cos_weight;
-                    acc_cos_weights += power_cos_weight;
-                }
-                valid_trace_count += 1;
-            }
-        }
-    }
-#endif
-    
-    if (valid_trace_count > 0)
-    {
-        relevant_trace_blend *= rcp(acc_cos_weights);
-
-        float update_factor = 0.05f;
-
-        float ray_to_texel_ratio = float(reg_settings.probe_trace_resolution) / float(reg_settings.probe_visibility_resolution);
-        update_factor *= ray_to_texel_ratio;
-
-        if (probe_info.validity < 0.5f)
-        {
-            update_factor = 1.0f;
-        }
-
-        float2 value = lerp(prev_frame_visibility, relevant_trace_blend, update_factor);
-
-        write_probe_texel_with_border(push.attach.probe_visibility.get(), reg_settings.probe_visibility_resolution, probe_texture_base_index, probe_texel, value);
+        const float max_depth = reg_cascade.max_visibility_distance;
+        const float2 prev_frame_visibility = push.attach.probe_visibility.get()[probe_texture_index];
+        const float trace_depth = min(abs(trace.a), max_depth);
+        // Smooth out hard contacts. Its always better to have a minimum difference to the average.
+        const float DIFF_TO_AVERAGE_BIAS = 0.01f;
+        const float difference_to_average = abs(max(0.0f, prev_frame_visibility.x) - trace_depth) + DIFF_TO_AVERAGE_BIAS * max_depth;
+        const float2 new_visibility = trace.a < 0.0f ? float2(-trace_depth, 0.0f) : float2(trace_depth, square(difference_to_average));
+        const float update_factor = fresh_probe ? 1.0f : 0.05f;
+        write_probe_texel_with_border(push.attach.probe_visibility.get(), probe_texel_res, probe_texture_base_index, probe_texel, lerp(prev_frame_visibility, new_visibility, update_factor));
     }
 }
 
@@ -468,13 +303,13 @@ func entry_update_probe_texels(
     let push = update_probe_texels_push;
     // Workgroups are wrapped into rows of PGI_UPDATE_LINEAR_WG_X.
     let flat_thread = (uint(gid.y) * PGI_UPDATE_LINEAR_WG_X + uint(gid.x)) * PGI_UPDATE_WG_SIZE + group_index;
-    if (push.update_radiance)
+    if (push.update_irradiance)
     {
-        entry_update_probe_color(flat_thread);
+        pgi_update_probe_irradiance(flat_thread);
     }
     else
     {
-        entry_update_probe_visibility(flat_thread);
+        pgi_update_probe_radiance_and_visibility(flat_thread);
     }
 }
 
@@ -517,7 +352,7 @@ func pgi_probe_ray_luma(Texture2DArray<float4> radiance_tex, int3 radiance_base,
 func pgi_update_probe_ray_cdf(PGISettings reg_settings, uint atlas_slot, int lane)
 {
     let push = update_probes_push;
-    let res = reg_settings.probe_color_resolution;
+    let res = reg_settings.probe_resolution;
     let texel_count = res * res;
 
     // Section of this lane: contiguous texels in row major order. Lanes past the last texel get an empty section.
@@ -527,7 +362,7 @@ func pgi_update_probe_ray_cdf(PGISettings reg_settings, uint atlas_slot, int lan
 
     // Radiance lives in the upper half of the color layers.
     Texture2DArray<float4> radiance_tex = push.attach.probe_color.get();
-    int3 radiance_base = pgi_probe_texture_base_offset<HAS_BORDER>(reg_settings, res, atlas_slot);
+    int3 radiance_base = pgi_probe_texture_base_offset(reg_settings, atlas_slot);
     radiance_base.z += reg_settings.probe_atlas_layers;
     uint* cdf_ptr = pgi_probe_ray_cdf(reg_settings, push.attach.probe_ray_cdf, atlas_slot);
 
@@ -637,9 +472,9 @@ func entry_update_probe(
     uint3 trace_base_texel = uint3(pgi_indirect_index_to_trace_tex_offset(reg_settings, indirect_index), 0);
 
     PGIProbeInfo probe_info = {}; // The dummy here is intentionally used to query default world space position.
-    float3 original_probe_position = pgi_probe_index_to_worldspace(reg_settings, reg_cascade, probe_info, probe_index);
+    float3 original_probe_position = pgi_probe_index_to_worldspace(reg_cascade, probe_info, probe_index);
     probe_info = PGIProbeInfo::load(reg_settings, reg_cascade, push.attach.probe_info.get(), probe_index);
-    float3 probe_position = pgi_probe_index_to_worldspace(reg_settings, reg_cascade, probe_info, probe_index);
+    float3 probe_position = pgi_probe_index_to_worldspace(reg_cascade, probe_info, probe_index);
 
     rand_seed(push.attach.globals.frame_index);
 
@@ -647,8 +482,8 @@ func entry_update_probe(
     const float SOME_LARGE_VALUE = 10000.0f;
     float2 texel_trace_noise = pgi_probe_trace_noise(probe_index, push.attach.globals.frame_index);
     const float max_probe_distance = reg_cascade.max_visibility_distance;
-    int s = reg_settings.probe_trace_resolution;
-    float trace_res_rcp = rcp(float(reg_settings.probe_trace_resolution));
+    int s = reg_settings.probe_resolution;
+    float trace_res_rcp = rcp(float(s));
     Texture2DArray<float4> trace_result_tex = push.attach.trace_result.get();
     let wave_iterations = round_up_div(s*s, WARP_SIZE);
 
@@ -860,7 +695,7 @@ func entry_update_probe(
     }
     
     // When the window moves, the probe data on the new border must be invalidated.
-    int4 prev_frame_probe_index = pgi_probe_index_to_prev_frame(reg_settings, reg_cascade, probe_index);
+    int4 prev_frame_probe_index = pgi_probe_index_to_prev_frame(reg_cascade, probe_index);
     bool prev_frame_invalid = any(prev_frame_probe_index.xyz < int3(0,0,0) || prev_frame_probe_index.xyz >= (reg_settings.probe_count));
     if (prev_frame_invalid)
     {
@@ -938,7 +773,7 @@ func entry_pre_update_probes(int3 dtid : SV_DispatchThreadID, int group_index : 
         return;
     }
 
-    int4 prev_frame_probe_index = pgi_probe_index_to_prev_frame(reg_settings, reg_cascade, probe_index);
+    int4 prev_frame_probe_index = pgi_probe_index_to_prev_frame(reg_cascade, probe_index);
 
     // The last probe in each dimension is never a base probe.
     // We clear these probes request counter to 0.
@@ -997,7 +832,7 @@ func entry_pre_update_probes(int3 dtid : SV_DispatchThreadID, int group_index : 
         for (int z = 0; z < 2; ++z)
         {
             let other_probe = int4(max(int3(0,0,0), probe_index.xyz - int3(x,y,z)), probe_index.w);
-            int4 other_probe_prev_frame = pgi_probe_index_to_prev_frame(reg_settings, reg_cascade, other_probe);
+            int4 other_probe_prev_frame = pgi_probe_index_to_prev_frame(reg_cascade, other_probe);
             let other_probe_is_new_base_probe = !pgi_is_cell_base_probe(reg_settings, other_probe_prev_frame);
             if (other_probe_is_new_base_probe)
             {
@@ -1032,7 +867,7 @@ func entry_pre_update_probes(int3 dtid : SV_DispatchThreadID, int group_index : 
                 probe_info = PGIProbeInfo::null();
                 probe_info.atlas_slot = free_list[allocator.free_count - 1 - pop_index];
                 // The slot still holds the cdf of its last probe, mark it as never written.
-                let texel_count = reg_settings.probe_color_resolution * reg_settings.probe_color_resolution;
+                let texel_count = reg_settings.probe_resolution * reg_settings.probe_resolution;
                 pgi_probe_ray_cdf(reg_settings, push.attach.probe_ray_cdf, probe_info.atlas_slot)[texel_count - 1] = 0;
             }
             else
@@ -1131,7 +966,7 @@ func entry_pre_update_probes(int3 dtid : SV_DispatchThreadID, int group_index : 
     }
 
     // Used for Debug Draws
-    float3 probe_position = pgi_probe_index_to_worldspace(reg_settings, reg_cascade, probe_info, probe_index);
+    float3 probe_position = pgi_probe_index_to_worldspace(reg_cascade, probe_info, probe_index);
 
     // Debug Draw Probe Grid
     if (reg_settings.debug_draw_grid && (probe_info.validity != 0.0f))
@@ -1150,7 +985,7 @@ func entry_pre_update_probes(int3 dtid : SV_DispatchThreadID, int group_index : 
             let other_valid = other_info.validity != 0.0f;
             if (other_valid)
             {
-                float3 other_pos = pgi_probe_index_to_worldspace(reg_settings, reg_cascade, other_info, other_probe_index);
+                float3 other_pos = pgi_probe_index_to_worldspace(reg_cascade, other_info, other_probe_index);
                 ShaderDebugLineDraw line = {};
                 line.start = probe_position;
                 line.end = other_pos;
@@ -1164,7 +999,7 @@ func entry_pre_update_probes(int3 dtid : SV_DispatchThreadID, int group_index : 
     {
         ShaderDebugLineDraw line = {};
         line.start = probe_position;
-        line.end = pgi_probe_index_to_worldspace(reg_settings, reg_cascade, PGIProbeInfo::null(), probe_index);
+        line.end = pgi_probe_index_to_worldspace(reg_cascade, PGIProbeInfo::null(), probe_index);
         line.color = float3(1,1,0);
         debug_draw_line(push.attach.globals.debug, line);
     }
@@ -1188,20 +1023,14 @@ func entry_pre_update_probes(int3 dtid : SV_DispatchThreadID, int group_index : 
             // One thread per texel, probes one after the other. Groups wrapped into rows to stay below the per dimension dispatch limit.
             const uint threads_per_group = uint(PGI_UPDATE_WG_SIZE);
             const uint groups_x_max = uint(PGI_UPDATE_LINEAR_WG_X);
-            let color_groups = round_up_div(probe_update_count * uint(reg_settings.probe_color_resolution * reg_settings.probe_color_resolution), threads_per_group);
-            let visibility_groups = round_up_div(probe_update_count * uint(reg_settings.probe_visibility_resolution * reg_settings.probe_visibility_resolution), threads_per_group);
-
-            let shade_rays_threads = 0;//settings.probe_trace_resolution * settings.probe_trace_resolution * probe_update_count;
-            let shade_rays_wgs = 0;//round_up_div(shade_rays_threads, PGI_SHADE_RAYS_X * PGI_SHADE_RAYS_Y * PGI_SHADE_RAYS_Z);
+            let irradiance_groups = round_up_div(probe_update_count * uint(reg_settings.probe_irradiance_resolution * reg_settings.probe_irradiance_resolution), threads_per_group);
+            // Radiance, visibility and the trace integration run one thread per texel at probe_resolution.
+            let texel_groups = round_up_div(probe_update_count * uint(reg_settings.probe_resolution * reg_settings.probe_resolution), threads_per_group);
 
             push.attach.probe_indirections.probe_update_dispatch = DispatchIndirectStruct(probe_update_workgroups_x,1,1);
             push.attach.probe_indirections.probe_trace_dispatch = DispatchIndirectStruct(probe_update_count * reg_settings.probe_ray_count, 1, 1);
-            push.attach.probe_indirections.probe_color_update_dispatch = DispatchIndirectStruct(min(color_groups, groups_x_max), round_up_div(color_groups, groups_x_max), 1);
-            push.attach.probe_indirections.probe_visibility_update_dispatch = DispatchIndirectStruct(min(visibility_groups, groups_x_max), round_up_div(visibility_groups, groups_x_max), 1);
-            // The trace integration runs one thread per trace texel (trace resolution), same linear layout as the texel updates.
-            let trace_integrate_groups = round_up_div(probe_update_count * uint(reg_settings.probe_trace_resolution * reg_settings.probe_trace_resolution), threads_per_group);
-            push.attach.probe_indirections.probe_trace_integrate_dispatch = DispatchIndirectStruct(min(trace_integrate_groups, groups_x_max), round_up_div(trace_integrate_groups, groups_x_max), 1);
-            push.attach.probe_indirections.probe_shade_rays_dispatch = DispatchIndirectStruct(shade_rays_wgs, 1, 1);
+            push.attach.probe_indirections.probe_irradiance_update_dispatch = DispatchIndirectStruct(min(irradiance_groups, groups_x_max), round_up_div(irradiance_groups, groups_x_max), 1);
+            push.attach.probe_indirections.probe_texel_update_dispatch = DispatchIndirectStruct(min(texel_groups, groups_x_max), round_up_div(texel_groups, groups_x_max), 1);
             push.attach.probe_indirections.probe_debug_draw_dispatch = DrawIndexedIndirectStruct(
                 PGI_DEBUG_PROBE_MESH_INDICES * 3,
                 (reg_settings.debug_probe_draw_mode != 0 || reg_settings.probe_inspect_pick) ? detailed_probe_count : 0,
@@ -1227,7 +1056,7 @@ func entry_pgi_trace_integrate(
 {
     let push = trace_integrate_push;
     PGISettings* settings = &push.attach.globals.pgi_settings;
-    let trace_res = settings->probe_trace_resolution;
+    let trace_res = settings->probe_resolution;
     // Workgroups are wrapped into rows of PGI_UPDATE_LINEAR_WG_X.
     let flat_thread = (uint(gid.y) * PGI_UPDATE_LINEAR_WG_X + uint(gid.x)) * PGI_UPDATE_WG_SIZE + group_index;
 
@@ -1337,13 +1166,14 @@ func entry_pgi_inspect(int group_index : SV_GroupIndex)
         return;
     }
 
-    let res = reg_settings.probe_color_resolution;
+    let res = reg_settings.probe_resolution;
     let texel_count = min(res * res, PGI_INSPECT_MAX_TEXELS);
-    let trace_res = reg_settings.probe_trace_resolution;
+    let trace_res = res;
+    let irradiance_res = reg_settings.probe_irradiance_resolution;
     let ray_count = min(int(reg_settings.probe_ray_count), PGI_INSPECT_MAX_TEXELS);
 
     PGIProbeInfo probe_info = PGIProbeInfo::load(reg_settings, reg_cascade, push.attach.probe_info.get(), probe_index);
-    let probe_position = pgi_probe_index_to_worldspace(reg_settings, reg_cascade, probe_info, probe_index);
+    let probe_position = pgi_probe_index_to_worldspace(reg_cascade, probe_info, probe_index);
 
     // Find out if the probe was traced this frame (it is in the update list) and if it is a different probe than the last frame's.
     if (group_index == 0)
@@ -1376,7 +1206,7 @@ func entry_pgi_inspect(int group_index : SV_GroupIndex)
 
     // Texels: irradiance (with hysteresis in .a), radiance, ray cdf.
     {
-        int3 radiance_base = pgi_probe_texture_base_offset<HAS_BORDER>(reg_settings, res, probe_info.atlas_slot);
+        int3 radiance_base = pgi_probe_texture_base_offset(reg_settings, probe_info.atlas_slot);
         int3 irradiance_base = radiance_base;
         radiance_base.z += reg_settings.probe_atlas_layers;
         uint* cdf = pgi_probe_ray_cdf(reg_settings, (uint*)(push.attach.probe_ray_cdf), probe_info.atlas_slot);
@@ -1385,7 +1215,11 @@ func entry_pgi_inspect(int group_index : SV_GroupIndex)
         {
             int y = i / res;
             int2 texel = int2(i - y * res, y);
-            data->irradiance[i] = color_tex[irradiance_base + int3(texel, 0)];
+            if (i < irradiance_res * irradiance_res)
+            {
+                int irradiance_y = i / irradiance_res;
+                data->irradiance[i] = color_tex[irradiance_base + int3(i - irradiance_y * irradiance_res, irradiance_y, 0)];
+            }
             data->radiance[i] = color_tex[radiance_base + int3(texel, 0)];
             data->cdf[i] = cdf[i];
         }
@@ -1413,15 +1247,15 @@ func entry_pgi_inspect(int group_index : SV_GroupIndex)
         }
         data->request_package = requests_tex[pgi_probe_to_stable_index(reg_settings, reg_cascade, probe_index)];
         data->requested = any_requested ? 1u : 0u;
-        let prev_frame_probe_index = pgi_probe_index_to_prev_frame(reg_settings, reg_cascade, probe_index);
+        let prev_frame_probe_index = pgi_probe_index_to_prev_frame(reg_cascade, probe_index);
         data->is_new_probe = (any(prev_frame_probe_index.xyz < int3(0, 0, 0)) || any(prev_frame_probe_index.xyz >= reg_settings.probe_count)) ? 1u : 0u;
     }
 
     // Visibility texels: mean ray distance (depth) and its deviation, at the visibility resolution.
     {
-        let vis_res = reg_settings.probe_visibility_resolution;
-        let vis_texel_count = min(vis_res * vis_res, PGI_INSPECT_MAX_TEXELS);
-        int3 visibility_base = pgi_probe_texture_base_offset<HAS_BORDER>(reg_settings, vis_res, probe_info.atlas_slot);
+        let vis_res = res;
+        let vis_texel_count = texel_count;
+        int3 visibility_base = pgi_probe_texture_base_offset(reg_settings, probe_info.atlas_slot);
         Texture2DArray<float2> visibility_tex = push.attach.probe_visibility.get();
         for (int i = group_index; i < vis_texel_count; i += PGI_INSPECT_WG_SIZE)
         {
@@ -1488,8 +1322,8 @@ func entry_pgi_inspect(int group_index : SV_GroupIndex)
         data->validity = probe_info.validity;
         data->max_visibility_distance = reg_cascade.max_visibility_distance;
         data->color_resolution = uint(res);
-        data->trace_resolution = uint(trace_res);
-        data->visibility_resolution = uint(reg_settings.probe_visibility_resolution);
+        data->irradiance_resolution = uint(irradiance_res);
+        data->visibility_resolution = uint(res);
         if (found)
         {
             data->ray_frame = frame_index;

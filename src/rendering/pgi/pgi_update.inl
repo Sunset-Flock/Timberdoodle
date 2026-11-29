@@ -10,10 +10,8 @@ struct PGIIndirections
 {
     DispatchIndirectStruct probe_update_dispatch;
     DispatchIndirectStruct probe_trace_dispatch;
-    DispatchIndirectStruct probe_color_update_dispatch;
-    DispatchIndirectStruct probe_visibility_update_dispatch;
-    DispatchIndirectStruct probe_trace_integrate_dispatch;
-    DispatchIndirectStruct probe_shade_rays_dispatch;
+    DispatchIndirectStruct probe_irradiance_update_dispatch;
+    DispatchIndirectStruct probe_texel_update_dispatch;     // radiance + visibility update and trace integration, one thread per texel
     DrawIndexedIndirectStruct probe_debug_draw_dispatch;
     daxa_u32 detailed_probe_count;
     daxa_u32 probe_update_count;
@@ -75,7 +73,7 @@ DAXA_DECL_TASK_HEAD_END
 struct PGIUpdateProbeTexelsPush
 {
     PGIUpdateProbeTexelsH::AttachmentShaderBlob attach;
-    bool update_radiance;
+    bool update_irradiance;
 };
 
 DAXA_DECL_COMPUTE_TASK_HEAD_BEGIN(PGIUpdateProbesH)
@@ -121,7 +119,7 @@ struct PGIInspectData
     daxa_f32vec3 ray_origin;        // probe position at the time of the trace
     daxa_f32 max_visibility_distance;
     daxa_u32 color_resolution;
-    daxa_u32 trace_resolution;
+    daxa_u32 irradiance_resolution;
     daxa_u32 visibility_resolution;
     // Probe requests. A probe is a vertex of up to 8 cells, each cell keeps a direct and an indirect request timer in its base probe
     // (set to 63 / 255 when the cell is sampled, counted down by one per frame). The probe is deleted (its info reset) once all of its cells have both timers at 0.
@@ -213,22 +211,4 @@ struct PGIEvalScreenIrradiancePush
     PGIEvalScreenIrradianceH::AttachmentShaderBlob attach;
     daxa_u32vec2 render_target_size;
     daxa_u32vec2 irradiance_image_size;
-};
-
-#define PGI_UPSCALE_SCREEN_IRRADIANCE_XY 8
-#define PGI_UPSCALE_SCREEN_IRRADIANCE_Z 1
-
-DAXA_DECL_COMPUTE_TASK_HEAD_BEGIN(PGIUpscaleScreenIrradianceH)
-DAXA_TH_BUFFER_PTR(READ_WRITE_CONCURRENT, daxa_RWBufferPtr(RenderGlobalData), globals)
-DAXA_TH_IMAGE_TYPED(SAMPLE, daxa::Texture2DId<daxa_f32>, main_cam_depth)
-DAXA_TH_IMAGE_TYPED(READ, daxa::RWTexture2DId<daxa_u32>, main_cam_detail_normals)
-DAXA_TH_IMAGE_TYPED(SAMPLE, daxa::Texture2DId<daxa_f32vec4>, half_irradiance_depth)
-DAXA_TH_IMAGE_TYPED(READ, daxa::RWTexture2DId<daxa_u32>, half_normals)
-DAXA_TH_IMAGE_TYPED(WRITE, daxa::RWTexture2DId<daxa_f32vec4>, full_res_pgi_irradiance)
-DAXA_DECL_TASK_HEAD_END
-
-struct PGIUpscaleScreenIrradiancePush
-{
-    PGIUpscaleScreenIrradianceH::AttachmentShaderBlob attach;
-    daxa_u32vec2 size;
 };

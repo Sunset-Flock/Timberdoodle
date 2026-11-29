@@ -1062,7 +1062,7 @@ auto Renderer::create_main_task_graph() -> daxa::TaskGraph
         pgi_info = ret.pgi_info;
         pgi_requests = ret.pgi_requests;
 
-        if (!render_context->render_data.rtgi_settings.enabled)
+        if (render_context->render_data.settings.diffuse_gi == GI_DIFFUSE_PROBES)
         {
             pgi_screen_irrdiance = task_pgi_eval_screen_irradiance({
                 tg,
@@ -1466,6 +1466,7 @@ auto Renderer::prepare_frame(
 
         render_context->render_data.cull_data = fill_cull_data(*render_context);
 
+        graphics_quality_apply(render_context->graphics_quality, render_context->render_data);
         pgi_resolve_settings(render_context->prev_pgi_settings, render_context->render_data);
     }
 
@@ -1493,6 +1494,8 @@ auto Renderer::prepare_frame(
         s.enable_memory_aliasing         != ps.enable_memory_aliasing         ||
         s.enable_async_compute           != ps.enable_async_compute           ||
         s.draw_from_observer             != ps.draw_from_observer             ||
+        s.diffuse_gi                     != ps.diffuse_gi                     ||
+        s.specular_gi                    != ps.specular_gi                    ||
         s.debug_draw_mode                != ps.debug_draw_mode                ||
         s.enable_reference_path_trace    != ps.enable_reference_path_trace    ||
         s.enable_separate_compute_meshlet_culling != ps.enable_separate_compute_meshlet_culling ||

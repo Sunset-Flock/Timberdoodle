@@ -1227,7 +1227,7 @@ static void rt_lab_test_end(RenderContext & render_context)
     lab.phase_frame = 0;
     lab.camera_locked = false;
     render_context.render_data.rt_lab_settings.enabled = lab.saved_lab_enabled;
-    render_context.render_data.rtgi_settings.enabled = lab.saved_rtgi_enabled;
+    render_context.graphics_quality.diffuse_gi = lab.saved_diffuse_gi;
 }
 
 static void rt_lab_test_start(RenderContext & render_context)
@@ -1251,7 +1251,7 @@ static void rt_lab_test_start(RenderContext & render_context)
     bool const reference = rt_lab_test_has_reference(setup);
 
     lab.saved_lab_enabled = render_data.rt_lab_settings.enabled;
-    lab.saved_rtgi_enabled = render_data.rtgi_settings.enabled;
+    lab.saved_diffuse_gi = render_context.graphics_quality.diffuse_gi;
     lab.camera_locked = true;
     lab.live_analysis = false;
     lab.live_result = {};
@@ -1733,7 +1733,7 @@ auto rt_lab_frame_update(RenderContext & render_context) -> bool
     }
     if (testing)
     {
-        render_data.rtgi_settings.enabled = 1;
+        render_context.graphics_quality.diffuse_gi = DiffuseGIQuality::RAYTRACED;
     }
     // Temporal shock: flip the point light culling inside the shock window of the run, restore it after the test.
     bool const shock_configured = testing && setup.shock_frames > 0;

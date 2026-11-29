@@ -230,18 +230,22 @@ void pgi_update_probe_texels_callback(daxa::TaskInterface ti, RenderContext* ren
     push.attach = ti.attachment_shader_blob;
 
 
-    push.update_radiance = true;
+    // Phase 1 irradiance, phase 2 radiance + visibility (reads the hysteresis phase 1 wrote). Same pipeline: see entry_update_probe_texels.
+    push.update_irradiance = true;
     ti.recorder.push_constant(push);
     ti.recorder.dispatch_indirect({
         .indirect_buffer = ti.id(AT.probe_indirections),
-        .offset = offsetof(PGIIndirections, probe_color_update_dispatch),
-    });  
-
-    push.update_radiance = false;
+        .offset = offsetof(PGIIndirections, probe_irradiance_update_dispatch),
+    });
+    ti.recorder.pipeline_barrier({
+        .src_access = daxa::AccessConsts::COMPUTE_SHADER_WRITE,
+        .dst_access = daxa::AccessConsts::COMPUTE_SHADER_READ,
+    });
+    push.update_irradiance = false;
     ti.recorder.push_constant(push);
     ti.recorder.dispatch_indirect({
         .indirect_buffer = ti.id(AT.probe_indirections),
-        .offset = offsetof(PGIIndirections, probe_visibility_update_dispatch),
+        .offset = offsetof(PGIIndirections, probe_texel_update_dispatch),
     });
 }
 
@@ -273,7 +277,7 @@ void pgi_trace_integrate_callback(daxa::TaskInterface ti, RenderContext* render_
     ti.recorder.push_constant(push);
     ti.recorder.dispatch_indirect({
         .indirect_buffer = ti.id(AT.probe_indirections),
-        .offset = offsetof(PGIIndirections, probe_trace_integrate_dispatch),
+        .offset = offsetof(PGIIndirections, probe_texel_update_dispatch),
     });
 }
 
@@ -401,9 +405,8 @@ auto pgi_significant_settings_change(PGISettings const & prev, PGISettings const
         prev.probe_count.y != curr.probe_count.y ||
         prev.probe_count.z != curr.probe_count.z ||
         prev.cascade_count != curr.cascade_count ||
-        prev.probe_color_resolution != curr.probe_color_resolution ||
-        prev.probe_trace_resolution != curr.probe_trace_resolution ||
-        prev.probe_visibility_resolution != curr.probe_visibility_resolution ||
+        prev.probe_resolution != curr.probe_resolution ||
+        prev.probe_irradiance_resolution != curr.probe_irradiance_resolution ||
         prev.probe_atlas_layers != curr.probe_atlas_layers ||
         prev.enabled != curr.enabled;
     return significant_settings_changed;
@@ -432,17 +435,17 @@ void pgi_resolve_settings(PGISettings const & prev_settings, RenderGlobalData & 
         return valid_resolutions.back();
     };
 
-    render_data.pgi_settings.probe_color_resolution = constrain_resolution(render_data.pgi_settings.probe_color_resolution);
-    render_data.pgi_settings.probe_visibility_resolution = constrain_resolution(render_data.pgi_settings.probe_visibility_resolution);
+    render_data.pgi_settings.probe_resolution = constrain_resolution(render_data.pgi_settings.probe_resolution);
+    // The irradiance must fit into the probe tile.
+    render_data.pgi_settings.probe_irradiance_resolution = constrain_resolution(std::min(render_data.pgi_settings.probe_irradiance_resolution, render_data.pgi_settings.probe_resolution));
 
     {
-        // Ray count per probe: the rays per texel factor only exists with ray guiding (same condition as pgi_ray_guiding_active in the shaders).
+        // Ray count per probe: the rays per texel factor only exists with ray guiding.
         auto & pgi = render_data.pgi_settings;
-        pgi.probe_trace_resolution = std::max(1, pgi.probe_trace_resolution);
         pgi.probe_rays_per_texel = std::clamp(pgi.probe_rays_per_texel, 0.125f, 16.0f);
-        u32 const trace_res = static_cast<u32>(pgi.probe_trace_resolution);
+        u32 const trace_res = static_cast<u32>(pgi.probe_resolution);
         u32 const texels = trace_res * trace_res;
-        bool const guided = pgi.probe_ray_guiding != 0 && pgi.probe_trace_resolution == pgi.probe_color_resolution;
+        bool const guided = pgi.probe_ray_guiding != 0;
         pgi.probe_ray_count = guided ? std::max(1u, static_cast<u32>(std::ceil(pgi.probe_rays_per_texel * static_cast<f32>(texels)))) : texels;
         pgi.probe_ray_rows = round_up_div(pgi.probe_ray_count, trace_res);
     }
@@ -495,10 +498,7 @@ void pgi_resolve_settings(PGISettings const & prev_settings, RenderGlobalData & 
         1.0f / static_cast<float>(render_data.pgi_settings.probe_count.y),
         1.0f / static_cast<float>(render_data.pgi_settings.probe_count.z),
     };
-    render_data.pgi_settings.irradiance_resolution_w_border = static_cast<float>(render_data.pgi_settings.probe_color_resolution + 2);
-    render_data.pgi_settings.irradiance_resolution_w_border_rcp = 1.0f / static_cast<float>(render_data.pgi_settings.probe_color_resolution + 2);;
-    render_data.pgi_settings.visibility_resolution_w_border = static_cast<float>(render_data.pgi_settings.probe_visibility_resolution + 2);
-    render_data.pgi_settings.visibility_resolution_w_border_rcp = 1.0f / static_cast<float>(render_data.pgi_settings.probe_visibility_resolution + 2);
+    render_data.pgi_settings.probe_tile_size_rcp = 1.0f / static_cast<float>(render_data.pgi_settings.probe_resolution + 2);
 
     {
         // The atlas has the layout of the probe textures, the worst case (every probe active) are probe_count.z * cascade_count layers.
@@ -532,133 +532,82 @@ void PGIState::initialize(daxa::Device& device)
     this->debug_probe_mesh_vertex_positions_addr = reinterpret_cast<daxa_f32vec3*>(device_addr + probe_triangles_mem_size);
 }
 
+void PGIState::destroy_probe_resources(daxa::Device& device)
+{
+    for (daxa::ExternalTaskImage* image : {&probe_color, &probe_visibility, &probe_info, &cell_requests})
+    {
+        if (!image->id().is_empty())
+        {
+            device.destroy_image(image->id());
+        }
+    }
+    for (daxa::ExternalTaskBuffer* buffer : {&probe_ray_cdf, &probe_atlas_allocator})
+    {
+        if (!buffer->id().is_empty())
+        {
+            device.destroy_buffer(buffer->id());
+        }
+    }
+    probe_color_view = daxa::NullTaskImage;
+    probe_visibility_view = daxa::NullTaskImage;
+    probe_info_view = daxa::NullTaskImage;
+    cell_requests_view = daxa::NullTaskImage;
+}
+
 void PGIState::recreate_and_clear(daxa::Device& device, PGISettings const & settings)
 {
-    if (!this->probe_color.id().is_empty() && !this->probe_color.id().is_empty())
-    {
-        device.destroy_image(this->probe_color.id());
-    }
-    if (!this->probe_visibility.id().is_empty() && !this->probe_visibility.id().is_empty())
-    {
-        device.destroy_image(this->probe_visibility.id());
-    }
-    if (!this->probe_info.id().is_empty() && !this->probe_info.id().is_empty())
-    {
-        device.destroy_image(this->probe_info.id());
-    }
-    if (!this->cell_requests.id().is_empty() && !this->cell_requests.id().is_empty())
-    {
-        device.destroy_image(this->cell_requests.id());
-    }
-    if (!this->probe_ray_cdf.id().is_empty())
-    {
-        device.destroy_buffer(this->probe_ray_cdf.id());
-    }
-    if (!this->probe_atlas_allocator.id().is_empty())
-    {
-        device.destroy_buffer(this->probe_atlas_allocator.id());
-    }
+    destroy_probe_resources(device);
 
-    daxa::ImageId probe_color_image = device.create_image({
-        .dimensions = 2,
-        .format = daxa::Format::R16G16B16A16_SFLOAT,
-        .size = {
-            static_cast<u32>(settings.probe_count.x * (settings.probe_color_resolution + 2)),
-            static_cast<u32>(settings.probe_count.y * (settings.probe_color_resolution + 2)),
-            1
-        },
-        .array_layer_count = static_cast<u32>(settings.probe_atlas_layers * 2),
-        .usage = daxa::ImageUsageFlagBits::TRANSFER_DST | 
-                daxa::ImageUsageFlagBits::TRANSFER_SRC | 
-                daxa::ImageUsageFlagBits::SHADER_STORAGE |
-                daxa::ImageUsageFlagBits::SHADER_SAMPLED,
-        .name = "pgi probe color",
-    });
-    daxa::ImageId probe_visibility_image = device.create_image({
-        .dimensions = 2,
-        .format = daxa::Format::R16G16_SFLOAT,
-        .size = {
-            static_cast<u32>(settings.probe_count.x * (settings.probe_visibility_resolution + 2)),
-            static_cast<u32>(settings.probe_count.y * (settings.probe_visibility_resolution + 2)),
-            1
-        },
-        .array_layer_count = static_cast<u32>(settings.probe_atlas_layers),
-        .usage = daxa::ImageUsageFlagBits::TRANSFER_DST | 
-                daxa::ImageUsageFlagBits::TRANSFER_SRC | 
-                daxa::ImageUsageFlagBits::SHADER_STORAGE |
-                daxa::ImageUsageFlagBits::SHADER_SAMPLED,
-        .name = "pgi probe visibility",
-    });
-    daxa::ImageId probe_info_image = device.create_image({
-        .dimensions = 2,
-        .format = daxa::Format::R32G32B32A32_UINT,
-        .size = {
-            static_cast<u32>(settings.probe_count.x),
-            static_cast<u32>(settings.probe_count.y),
-            1
-        },
-        .array_layer_count = static_cast<u32>(settings.probe_count.z * settings.cascade_count),
-        .usage = daxa::ImageUsageFlagBits::TRANSFER_DST | 
-                daxa::ImageUsageFlagBits::TRANSFER_SRC | 
-                daxa::ImageUsageFlagBits::SHADER_STORAGE |
-                daxa::ImageUsageFlagBits::SHADER_SAMPLED,
-        .name = "pgi probe info tex",
-    });
-    daxa::ImageId cell_requests_image = device.create_image({
-        .dimensions = 2,
-        .format = daxa::Format::R32_UINT,
-        .size = {
-            static_cast<u32>(settings.probe_count.x),
-            static_cast<u32>(settings.probe_count.y),
-            1
-        },
-        .array_layer_count = static_cast<u32>(settings.probe_count.z * settings.cascade_count),
-        .usage = daxa::ImageUsageFlagBits::TRANSFER_DST | 
-                daxa::ImageUsageFlagBits::TRANSFER_SRC | 
-                daxa::ImageUsageFlagBits::SHADER_STORAGE |
-                daxa::ImageUsageFlagBits::SHADER_SAMPLED,
-        .name = "pgi cell requests tex",
-    });
+    // All probe images have probe_count.xy probes per layer, texels_per_probe x texels_per_probe texels each.
+    auto create_probe_image = [&](daxa::Format format, i32 texels_per_probe, i32 layers, char const * name) -> daxa::ExternalTaskImage
+    {
+        return daxa::ExternalTaskImage({
+            .image = device.create_image({
+                .dimensions = 2,
+                .format = format,
+                .size = {
+                    static_cast<u32>(settings.probe_count.x * texels_per_probe),
+                    static_cast<u32>(settings.probe_count.y * texels_per_probe),
+                    1
+                },
+                .array_layer_count = static_cast<u32>(layers),
+                .usage = daxa::ImageUsageFlagBits::TRANSFER_DST |
+                        daxa::ImageUsageFlagBits::TRANSFER_SRC |
+                        daxa::ImageUsageFlagBits::SHADER_STORAGE |
+                        daxa::ImageUsageFlagBits::SHADER_SAMPLED,
+                .name = name,
+            }),
+            .name = name,
+        });
+    };
+    i32 const grid_layers = settings.probe_count.z * settings.cascade_count;
+    // Atlas images: one texel border per probe. Color holds irradiance and radiance (second half of the layers).
+    probe_color = create_probe_image(daxa::Format::R16G16B16A16_SFLOAT, settings.probe_resolution + 2, settings.probe_atlas_layers * 2, "pgi probe color");
+    probe_visibility = create_probe_image(daxa::Format::R16G16_SFLOAT, settings.probe_resolution + 2, settings.probe_atlas_layers, "pgi probe visibility");
+    // Dense images: one texel per probe of every cascade.
+    probe_info = create_probe_image(daxa::Format::R32G32B32A32_UINT, 1, grid_layers, "pgi probe info tex");
+    cell_requests = create_probe_image(daxa::Format::R32_UINT, 1, grid_layers, "pgi cell requests tex");
     // Never written probes read as 0, which the consumer treats as "no cdf yet".
-    daxa::BufferId probe_ray_cdf_buffer = device.create_buffer({
-        .size = static_cast<u64>(settings.probe_atlas_capacity) * static_cast<u64>(settings.probe_color_resolution * settings.probe_color_resolution) * sizeof(u32),
+    probe_ray_cdf = daxa::ExternalTaskBuffer({
+        .buffer = device.create_buffer({
+            .size = static_cast<u64>(settings.probe_atlas_capacity) * static_cast<u64>(settings.probe_resolution * settings.probe_resolution) * sizeof(u32),
+            .name = "pgi probe ray cdf",
+        }),
         .name = "pgi probe ray cdf",
     });
     // Cleared = not initialized, the atlas maintenance fills the free list.
-    daxa::BufferId probe_atlas_allocator_buffer = device.create_buffer({
-        .size = sizeof(PGIAtlasAllocator) + static_cast<u64>(settings.probe_atlas_capacity) * 2 * sizeof(u32),
+    probe_atlas_allocator = daxa::ExternalTaskBuffer({
+        .buffer = device.create_buffer({
+            .size = sizeof(PGIAtlasAllocator) + static_cast<u64>(settings.probe_atlas_capacity) * 2 * sizeof(u32),
+            .name = "pgi probe atlas allocator",
+        }),
         .name = "pgi probe atlas allocator",
     });
 
-    this->probe_color = daxa::ExternalTaskImage({
-        .image = probe_color_image,
-        .name = "pgi probe color",
-    });
-    this->probe_visibility = daxa::ExternalTaskImage({
-        .image = probe_visibility_image,
-        .name = "pgi probe visibility",
-    });
-    this->probe_info = daxa::ExternalTaskImage({
-        .image =  probe_info_image,
-        .name = "pgi probe info tex",
-    });
-    this->cell_requests = daxa::ExternalTaskImage({
-        .image =  cell_requests_image,
-        .name = "pgi cell requests tex",
-    });
-    this->probe_ray_cdf = daxa::ExternalTaskBuffer({
-        .buffer = probe_ray_cdf_buffer,
-        .name = "pgi probe ray cdf",
-    });
-    this->probe_atlas_allocator = daxa::ExternalTaskBuffer({
-        .buffer = probe_atlas_allocator_buffer,
-        .name = "pgi probe atlas allocator",
-    });
-
-    probe_color_view = this->probe_color.view().layers(0, static_cast<u32>(settings.probe_atlas_layers * 2));
-    probe_visibility_view = this->probe_visibility.view().layers(0, static_cast<u32>(settings.probe_atlas_layers));
-    probe_info_view = this->probe_info.view().layers(0, static_cast<u32>(settings.probe_count.z * settings.cascade_count));
-    cell_requests_view = this->cell_requests.view().layers(0, static_cast<u32>(settings.probe_count.z * settings.cascade_count));
+    probe_color_view = probe_color.view().layers(0, static_cast<u32>(settings.probe_atlas_layers * 2));
+    probe_visibility_view = probe_visibility.view().layers(0, static_cast<u32>(settings.probe_atlas_layers));
+    probe_info_view = probe_info.view().layers(0, static_cast<u32>(grid_layers));
+    cell_requests_view = cell_requests.view().layers(0, static_cast<u32>(grid_layers));
 
     daxa::TaskGraph tg{{
         .device = device,
@@ -687,34 +636,7 @@ void PGIState::cleanup(daxa::Device& device)
     {
         device.destroy_buffer(this->debug_probe_mesh_buffer);
     }
-    if (!this->probe_color.id().is_empty() && !this->probe_color.id().is_empty())
-    {
-        device.destroy_image(this->probe_color.id());
-        probe_color_view = daxa::NullTaskImage;
-    }
-    if (!this->probe_visibility.id().is_empty() && !this->probe_visibility.id().is_empty())
-    {
-        device.destroy_image(this->probe_visibility.id());
-        probe_visibility_view = daxa::NullTaskImage;
-    }
-    if (!this->probe_info.id().is_empty() && !this->probe_info.id().is_empty())
-    {
-        device.destroy_image(this->probe_info.id());
-        probe_info_view = daxa::NullTaskImage;
-    }
-    if (!this->cell_requests.id().is_empty() && !this->cell_requests.id().is_empty())
-    {
-        device.destroy_image(this->cell_requests.id());
-        cell_requests_view = daxa::NullTaskImage;
-    }
-    if (!this->probe_ray_cdf.id().is_empty())
-    {
-        device.destroy_buffer(this->probe_ray_cdf.id());
-    }
-    if (!this->probe_atlas_allocator.id().is_empty())
-    {
-        device.destroy_buffer(this->probe_atlas_allocator.id());
-    }
+    destroy_probe_resources(device);
     if (!this->inspect_buffer.id().is_empty())
     {
         device.destroy_buffer(this->inspect_buffer.id());
@@ -728,7 +650,7 @@ auto pgi_create_trace_result_texture(daxa::TaskGraph& tg, PGISettings& settings,
     return tg.create_task_image({
         .format = daxa::Format::R16G16B16A16_SFLOAT,
         .size = { 
-            static_cast<u32>(settings.probe_trace_resolution * PGI_TRACE_TEX_PROBES_X),
+            static_cast<u32>(settings.probe_resolution * PGI_TRACE_TEX_PROBES_X),
             static_cast<u32>(settings.probe_ray_rows * (PGI_MAX_UPDATES_PER_FRAME / PGI_TRACE_TEX_PROBES_X)),
             1,
         },
@@ -742,8 +664,8 @@ auto pgi_create_trace_summary_texture(daxa::TaskGraph& tg, PGISettings& settings
     return tg.create_task_image({
         .format = daxa::Format::R16G16B16A16_SFLOAT,
         .size = {
-            static_cast<u32>(settings.probe_trace_resolution * PGI_TRACE_TEX_PROBES_X),
-            static_cast<u32>(settings.probe_trace_resolution * (PGI_MAX_UPDATES_PER_FRAME / PGI_TRACE_TEX_PROBES_X)),
+            static_cast<u32>(settings.probe_resolution * PGI_TRACE_TEX_PROBES_X),
+            static_cast<u32>(settings.probe_resolution * (PGI_MAX_UPDATES_PER_FRAME / PGI_TRACE_TEX_PROBES_X)),
             1,
         },
         .array_layer_count = 1,
@@ -756,8 +678,8 @@ auto pgi_create_trace_summary_count_texture(daxa::TaskGraph& tg, PGISettings& se
     return tg.create_task_image({
         .format = daxa::Format::R16_UINT,
         .size = {
-            static_cast<u32>(settings.probe_trace_resolution * PGI_TRACE_TEX_PROBES_X),
-            static_cast<u32>(settings.probe_trace_resolution * (PGI_MAX_UPDATES_PER_FRAME / PGI_TRACE_TEX_PROBES_X)),
+            static_cast<u32>(settings.probe_resolution * PGI_TRACE_TEX_PROBES_X),
+            static_cast<u32>(settings.probe_resolution * (PGI_MAX_UPDATES_PER_FRAME / PGI_TRACE_TEX_PROBES_X)),
             1,
         },
         .array_layer_count = 1,

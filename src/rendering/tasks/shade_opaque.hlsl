@@ -882,29 +882,34 @@ void entry_main_cs(
         const float3 specular_f0 = brdf_specular_f0(albedo, material_point.metalness);
         const float3 sun_specular = shadow * sun_illuminance * brdf_ggx_specular_nol(mapped_normal, view_dir, sun_direction, specular_f0, material_point.roughness);
 
-        float3 indirect_lighting = {};        
-        if (AT.globals.pgi_settings.enabled)
+        // Indirect diffuse and specular, chosen by the graphics quality (settings.diffuse_gi / specular_gi, see graphics_quality_apply).
+        float3 sky_irradiance = {};
+        if (AT.globals.settings.diffuse_gi == GI_DIFFUSE_FLAT || AT.globals.settings.specular_gi == GI_SPECULAR_FLAT)
+        {
+            const float4 compressed_indirect_lighting = TextureCube<float4>::get(AT.sky_ibl).SampleLevel(SamplerState::get(AT.globals->samplers.linear_clamp), mapped_normal, 0);
+            sky_irradiance = compressed_indirect_lighting.rgb * 3.14 * 2 * compressed_indirect_lighting.a;
+        }
+
+        float3 indirect_lighting = sky_irradiance;
+        if (AT.globals.settings.diffuse_gi == GI_DIFFUSE_PROBES)
         {
             if (AT.globals.settings.draw_from_observer == 1)
             {
                 PGISampleInfo pgi_sample_info = PGISampleInfo();
-                const float3 pgi_indirect_irradiance = pgi_sample_probe_volume(
+                indirect_lighting = pgi_sample_probe_volume(
                     AT.globals, &AT.globals.pgi_settings, pgi_sample_info,
-                    tri_point.world_position, camera.position, material_point.normal, tri_point.face_normal, 
+                    tri_point.world_position, camera.position, material_point.normal, tri_point.face_normal,
                     AT.pgi_color.get(), AT.pgi_visibility.get(), AT.pgi_info.get(), AT.pgi_requests.get_formatted()
                 );
-                indirect_lighting = pgi_indirect_irradiance;
             }
             else
             {
-                float3 pgi_irradiance = push.attachments.attachments.pgi_screen_irrdiance.get()[index].rgb;
-                indirect_lighting = pgi_irradiance;
+                indirect_lighting = push.attachments.attachments.pgi_screen_irrdiance.get()[index].rgb;
             }
         }
-        else
+        if (AT.globals.settings.diffuse_gi == GI_DIFFUSE_RAYTRACED)
         {
-            const float4 compressed_indirect_lighting = TextureCube<float4>::get(AT.sky_ibl).SampleLevel(SamplerState::get(AT.globals->samplers.linear_clamp), mapped_normal, 0);
-            indirect_lighting = compressed_indirect_lighting.rgb * 3.14 * 2 * compressed_indirect_lighting.a;
+            indirect_lighting = AT.rtgi_per_pixel_diffuse.get()[int3(index,0)].rgb * rcp(M_FRAC_1_PI);
         }
 
         ambient_occlusion = 1.0f;
@@ -913,20 +918,23 @@ void entry_main_cs(
             ambient_occlusion = lerp(AT.ao_image.get().Load(index).r, 1.0f, 0.001f);
         }
 
-        // Indirect specular: pre-filtered incoming specular radiance when a specular denoiser provides it (RTGI does not). Without it, fall back
-        // to the indirect irradiance / PI (a fully rough, uniformly lit environment approximation).
-        float3 indirect_specular_radiance = indirect_lighting * M_FRAC_1_PI * ambient_occlusion;
-
-        const bool rtgi_enabled = AT.globals.rtgi_settings.enabled;
-        if (rtgi_enabled)
+        // Off: none. Flat: the sky irradiance / PI (a fully rough, uniformly lit environment approximation).
+        float3 indirect_specular_radiance = {};
+        if (AT.globals.settings.specular_gi == GI_SPECULAR_FLAT)
         {
-            indirect_lighting = AT.rtgi_per_pixel_diffuse.get()[int3(index,0)].rgb * rcp(M_FRAC_1_PI);
-            indirect_specular_radiance = indirect_lighting * M_FRAC_1_PI * ambient_occlusion;
-            if (!AT.rtgi_per_pixel_specular.id.is_empty())
-            {
-                indirect_specular_radiance = AT.rtgi_per_pixel_specular.get()[int3(index,0)].rgb;
-            }
-            // ambient_occlusion = 1.0f;
+            indirect_specular_radiance = sky_irradiance * M_FRAC_1_PI * ambient_occlusion;
+        }
+        if (AT.globals.settings.specular_gi == GI_SPECULAR_PROBES)
+        {
+            // Probe radiance in the dominant direction of the specular lobe: the reflection, bent towards the normal for rough surfaces.
+            PGISampleInfo info = PGISampleInfo();
+            info.sample_mode = PGI_SAMPLE_MODE_RADIANCE;
+            info.sample_direction = normalize(lerp(reflect(primary_ray, material_point.normal), material_point.normal, square(material_point.roughness)));
+            indirect_specular_radiance = ambient_occlusion * pgi_sample_probe_volume(
+                AT.globals, &AT.globals.pgi_settings, info,
+                tri_point.world_position, camera.position, material_point.normal, tri_point.face_normal,
+                AT.pgi_color.get(), AT.pgi_visibility.get(), AT.pgi_info.get(), AT.pgi_requests.get_formatted()
+            );
         }
         const float3 indirect_specular = indirect_specular_radiance * brdf_env_approx(specular_f0, material_point.roughness, NoV);
 
@@ -1156,6 +1164,24 @@ void entry_main_cs(
                     write_debug_image(dbg, dbg_slot, index, float4(pgi_color * AT.globals->exposure, debug_alpha + 1.0f));
                     break;
                 }
+                case DEBUG_DRAW_MODE_PGI_REFLECTIONS:
+                {
+                    // Preview of PGI sampled indirect reflections: probe radiance looked up in the mirror direction (no fresnel, no roughness).
+                    PGISampleInfo info = PGISampleInfo();
+                    info.request_mode = PGI_REQUEST_MODE_NONE;
+                    info.sample_mode = PGI_SAMPLE_MODE_RADIANCE;
+                    info.sample_direction = reflect(primary_ray, material_point.normal);
+                    let pgi_color = pgi_sample_probe_volume(
+                        AT.globals, &AT.globals.pgi_settings, info,
+                        tri_point.world_position, AT.globals.view_camera.position, material_point.normal, tri_point.face_normal,
+                        AT.pgi_color.get(),
+                        AT.pgi_visibility.get(),
+                        AT.pgi_info.get(),
+                        AT.pgi_requests.get()
+                    );
+                    write_debug_image(dbg, dbg_slot, index, float4(pgi_color * AT.globals->exposure, debug_alpha + 1.0f));
+                    break;
+                }
                 case DEBUG_DRAW_MODE_PGI_CASCADE_SMOOTH:
                 case DEBUG_DRAW_MODE_PGI_CASCADE_ABSOLUTE:
                 {
@@ -1173,7 +1199,7 @@ void entry_main_cs(
                         if (in_cascade)
                         {
                             pgi_absolute_cascade = cascade;
-                            float3 grid_coord = pgi_grid_coord_of_position(reg_pgi_settings, reg_pgi_cascade, material_point.position);
+                            float3 grid_coord = pgi_grid_coord_of_position(reg_pgi_cascade, material_point.position);
                             int4 base_probe = int4(floor(grid_coord), cascade);
                             pgi_is_center_8 = any(base_probe.xyz >= pgi.probe_count/2-1 && base_probe.xyz < pgi.probe_count/2);
                             let stable_index = pgi_probe_to_stable_index(reg_pgi_settings, reg_pgi_cascade, base_probe);
@@ -1259,23 +1285,6 @@ void entry_main_cs(
             }
         }
 #endif // SHADE_OPAQUE_DEBUG
-        
-        // pgi based reflections
-        if (false)
-        {
-            PGISampleInfo info = PGISampleInfo();
-            info.sample_mode = PGI_SAMPLE_MODE_RADIANCE;
-            info.color_filter_nearest = true;
-            
-            output_value.rgb = ambient_occlusion * pgi_sample_probe_volume(
-                AT.globals, &AT.globals.pgi_settings, info,
-                tri_point.world_position, AT.globals.view_camera.position, reflect(primary_ray, material_point.normal), tri_point.face_normal,
-                AT.pgi_color.get(),
-                AT.pgi_visibility.get(),
-                AT.pgi_info.get(),
-                AT.pgi_requests.get()
-            );
-        }
         
 #if SHADE_OPAQUE_DEBUG
         if (debug_mark_light_influence_counter && AT.globals.light_settings.debug_mark_influence)

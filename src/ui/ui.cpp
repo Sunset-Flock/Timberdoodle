@@ -86,6 +86,7 @@ namespace
         "PGI_LOW_QUALITY_SAMPLING",
         "PGI_IRRADIANCE",
         "PGI_RADIANCE",
+        "PGI_REFLECTIONS",
         "RTGI_DEBUG_PRIMARY_TRACE",
         "RTGI_TRACE_CLOCKS",
         "RTGI_RAYS_SHOT",
@@ -1025,7 +1026,6 @@ void UIEngine::ui_renderer_settings(RenderContext & render_context, ApplicationS
             if (ImGui::Button("Take Screenshot (F1)")) { app_state.request_screenshot = true; }
             ImGui::Checkbox("enable reference path trace", reinterpret_cast<bool *>(&render_data.settings.enable_reference_path_trace));
             ImGui::Checkbox("decompose scene", r_cast<bool *>(&app_state.decompose_bistro));
-            ImGui::Checkbox("enable vsync", r_cast<bool *>(&render_data.settings.enable_vsync));
             {
                 // GPU selection: saved to GPU_PREFERENCE_PATH, applied on the next start.
                 static std::string pending = load_gpu_preference();
@@ -1054,11 +1054,23 @@ void UIEngine::ui_renderer_settings(RenderContext & render_context, ApplicationS
                     ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.2f, 1.0f), "Restart to switch to %s", pending.c_str());
                 }
             }
-            std::array<char const * const, 2> aa_modes = {
-                "NONE",
-                "SUPER_SAMPLE",
-            };
-            ImGui::Combo("anti_aliasing_mode", &render_data.settings.anti_aliasing_mode, aa_modes.data(), s_cast<i32>(aa_modes.size()));
+            if (ImGui::CollapsingHeader("Graphics Quality", ImGuiTreeNodeFlags_DefaultOpen))
+            {
+                // Which systems run follows from these (graphics_quality_apply).
+                auto & quality = render_context.graphics_quality;
+                std::array<char const * const, 3> diffuse_gi_names = {"Flat", "Probes", "Raytraced"};
+                ImGui::Combo("Diffuse Global Illumination", reinterpret_cast<i32 *>(&quality.diffuse_gi), diffuse_gi_names.data(), s_cast<i32>(diffuse_gi_names.size()));
+                ImGui::SetItemTooltip("Flat: sky ambient only. Probes: PGI irradiance. Raytraced: RTGI per pixel diffuse, its ray hits are shaded with PGI (PGI keeps running).");
+                std::array<char const * const, 3> specular_gi_names = {"Off", "Flat", "Probes"};
+                ImGui::Combo("Specular Global Illumination", reinterpret_cast<i32 *>(&quality.specular_gi), specular_gi_names.data(), s_cast<i32>(specular_gi_names.size()));
+                ImGui::SetItemTooltip("Off: no indirect specular. Flat: sky ambient. Probes: PGI radiance in the reflection direction (bent towards the normal for rough surfaces).\nPGI and RTGI are both off only with Diffuse Flat and Specular Off or Flat.");
+                ImGui::Checkbox("VSync", r_cast<bool *>(&render_data.settings.enable_vsync));
+                std::array<char const * const, 2> aa_modes = {
+                    "NONE",
+                    "SUPER_SAMPLE",
+                };
+                ImGui::Combo("Anti Aliasing", &render_data.settings.anti_aliasing_mode, aa_modes.data(), s_cast<i32>(aa_modes.size()));
+            }
             if (ImGui::CollapsingHeader("Lights Settings"))
             {
                 {
@@ -1262,13 +1274,13 @@ void UIEngine::ui_renderer_settings(RenderContext & render_context, ApplicationS
                         DEBUG_DRAW_MODE_PGI_LOW_QUALITY_SAMPLING,
                         DEBUG_DRAW_MODE_PGI_IRRADIANCE,
                         DEBUG_DRAW_MODE_PGI_RADIANCE,
+                        DEBUG_DRAW_MODE_PGI_REFLECTIONS,
                         DEBUG_DRAW_MODE_INDIRECT_DIFFUSE,
                         DEBUG_DRAW_MODE_INDIRECT_DIFFUSE_AO,
                         DEBUG_DRAW_MODE_AO,
                         DEBUG_DRAW_MODE_ALL_DIFFUSE,
                     }, debug_visualization_index_override);
                 }
-                ImGui::Checkbox("Enable", reinterpret_cast<bool *>(&render_data.pgi_settings.enabled));
                 ImGui::Checkbox("Enable Probe Repositioning", reinterpret_cast<bool *>(&render_data.pgi_settings.probe_repositioning));
                 ImGui::Checkbox("Enable Probe Repositioning Spring", reinterpret_cast<bool *>(&render_data.pgi_settings.probe_repositioning_spring_force));
                 ImGui::InputInt("Cascade Count", &render_data.pgi_settings.cascade_count);
@@ -1284,17 +1296,15 @@ void UIEngine::ui_renderer_settings(RenderContext & render_context, ApplicationS
                 ImGui::Combo("Update Rate", &render_data.pgi_settings.update_rate, update_rates.data(), s_cast<i32>(update_rates.size()));
                 ImGui::SliderFloat("Probe Atlas Size", &render_data.pgi_settings.probe_atlas_size, 0.01f, 1.0f, "%.2f");
                 ImGui::SetItemTooltip("Probe atlas slots relative to the worst case (every probe of every cascade active).\nOnly active probes own a slot, requested probes that get none (atlas full) stay inactive.");
-                ImGui::InputInt("Probe Surface Resolution", &render_data.pgi_settings.probe_color_resolution);
-                ImGui::InputInt("Probe Trace Resolution  ", &render_data.pgi_settings.probe_trace_resolution);
+                ImGui::InputInt("Probe Resolution", &render_data.pgi_settings.probe_resolution);
+                ImGui::SetItemTooltip("Texels per side of the probe radiance, visibility and trace.");
+                ImGui::InputInt("Probe Irradiance Resolution", &render_data.pgi_settings.probe_irradiance_resolution);
+                ImGui::Checkbox("Probe Firefly Filter", reinterpret_cast<bool *>(&render_data.pgi_settings.probe_firefly_filter));
+                ImGui::SetItemTooltip("Scale down trace texels that are more than 32 times brighter than the texel's last irradiance before they are integrated.");
                 ImGui::Checkbox("Probe Ray Guiding", reinterpret_cast<bool *>(&render_data.pgi_settings.probe_ray_guiding));
                 ImGui::SetItemTooltip("Distribute the probe rays over the probe texels by the radiance of the texels (floored by the base fraction)\ninstead of one ray per texel. Needs the probe trace resolution to equal the probe surface resolution.");
-                if (render_data.pgi_settings.probe_ray_guiding && render_data.pgi_settings.probe_trace_resolution != render_data.pgi_settings.probe_color_resolution)
                 {
-                    ImGui::SameLine();
-                    ImGui::TextColored(ImVec4(1.0f, 0.5f, 0.2f, 1.0f), "(off: trace res != surface res)");
-                }
-                {
-                    bool const guiding_active = render_data.pgi_settings.probe_ray_guiding && render_data.pgi_settings.probe_trace_resolution == render_data.pgi_settings.probe_color_resolution;
+                    bool const guiding_active = render_data.pgi_settings.probe_ray_guiding;
                     ImGui::BeginDisabled(!guiding_active);
                     ImGui::InputFloat("Rays Per Texel", &render_data.pgi_settings.probe_rays_per_texel, 0.25f, 1.0f, "%.3f");
                     ImGui::EndDisabled();
@@ -1306,8 +1316,6 @@ void UIEngine::ui_renderer_settings(RenderContext & render_context, ApplicationS
                 ImGui::SetItemTooltip("No probe texel gets more than this importance, exactly: the texels above it are clamped to it and the freed rays go to the other texels. Importance of a probe texel = its share of the probe's rays relative to a uniform spread. 1 = the mean: one ray per texel on average(this is then multiplied with Rays Per Texel).\nA clamp of importance 1 therefore shoots exactly 1 ray per texel (times Rays Per Texel), 16 = at most 16 times that.");
                 ImGui::Checkbox("Direct Trace Dispatch", reinterpret_cast<bool *>(&render_data.pgi_settings.probe_trace_direct_dispatch));
                 ImGui::SetItemTooltip("Dispatch the probe rays directly over the worst case number of probes (update rate and update list size) and let the raygen exit early,\ninstead of the indirect dispatch over the exact number of rays.");
-                ImGui::InputInt("Probe Visibility Resolution  ", &render_data.pgi_settings.probe_visibility_resolution);
-                ImGui::InputFloat("Probe cos wrap around", &render_data.pgi_settings.cos_wrap_around);
                 ImGui::InputFloat3("Probe range", &render_data.pgi_settings.probe_range.x);
                 ImGui::InputInt3("Probe Count", &render_data.pgi_settings.probe_count.x);
                 ImGui::SeparatorText("Debug");
@@ -1338,7 +1346,6 @@ void UIEngine::ui_renderer_settings(RenderContext & render_context, ApplicationS
                 };
                 tido::ui::filter_combo("Debug Probe Draw", &render_data.pgi_settings.debug_probe_draw_mode, debug_daw_modes.data(), s_cast<i32>(debug_daw_modes.size()));
                 ImGui::InputInt("Debug Force Cascade", &render_data.pgi_settings.debug_force_cascade);
-                ImGui::InputInt3("Debug Probe Index", &render_data.pgi_settings.debug_probe_index.x);
 
                 ImGui::SeparatorText("Probe Inspection");
                 auto & inspect = render_context.pgi_inspect;
@@ -1497,7 +1504,7 @@ void UIEngine::ui_renderer_settings(RenderContext & render_context, ApplicationS
                     ImGui::SameLine();
                     {
                         f32 const scale = rgb_view(data->irradiance);
-                        draw_octahedral("Irradiance", res, [&](u32 i) { auto const & t = data->irradiance[i]; return ImVec4(display(t.x * scale), display(t.y * scale), display(t.z * scale), 1.0f); },
+                        draw_octahedral("Irradiance", std::clamp<u32>(data->irradiance_resolution, 1u, res), [&](u32 i) { auto const & t = data->irradiance[i]; return ImVec4(display(t.x * scale), display(t.y * scale), display(t.z * scale), 1.0f); },
                             [&](u32 i) { auto const & t = data->irradiance[i]; ImGui::Text("irradiance (%.4f, %.4f, %.4f)\nhysteresis %.3f", t.x, t.y, t.z, t.w); });
                     }
                     ImGui::SameLine();
@@ -1523,15 +1530,15 @@ void UIEngine::ui_renderer_settings(RenderContext & render_context, ApplicationS
                             });
                     }
                     {
-                        // Second row: hysteresis (irradiance .a, the blend weight of the old value, 0..0.95) and depth (visibility mean ray distance).
+                        // Second row: hysteresis (radiance .a = the irradiance texel's, the blend weight of the old value, 0..0.95) and depth (visibility mean ray distance).
                         f32 mean_hysteresis = 0.0f;
                         for (u32 i = 0; i < texel_count; ++i)
                         {
-                            mean_hysteresis += data->irradiance[i].w;
+                            mean_hysteresis += data->radiance[i].w;
                         }
                         mean_hysteresis /= s_cast<f32>(texel_count);
-                        draw_octahedral("Hysteresis", res, [&](u32 i) { f32 const v = std::clamp(data->irradiance[i].w, 0.0f, 1.0f); return ImVec4(v, v, v, 1.0f); },
-                            [&](u32 i) { ImGui::Text("hysteresis %.3f (probe mean %.3f)", data->irradiance[i].w, mean_hysteresis); });
+                        draw_octahedral("Hysteresis", res, [&](u32 i) { f32 const v = std::clamp(data->radiance[i].w, 0.0f, 1.0f); return ImVec4(v, v, v, 1.0f); },
+                            [&](u32 i) { ImGui::Text("hysteresis %.3f (probe mean %.3f)", data->radiance[i].w, mean_hysteresis); });
                     }
                     ImGui::SameLine();
                     {
@@ -1582,7 +1589,6 @@ void UIEngine::ui_renderer_settings(RenderContext & render_context, ApplicationS
                     DEBUG_DRAW_MODE_ROUGHNESS,
                     DEBUG_DRAW_MODE_METALNESS,
                 }, debug_visualization_index_override);
-                ImGui::Checkbox("Enabled", reinterpret_cast<bool *>(&render_data.rtgi_settings.enabled));
                 // Accumulated GPU time (microseconds) for a set of render-time slots.
                 auto rtgi_section_us = [&](std::initializer_list<u32> indices) -> f32 {
                     u64 sum = 0;
@@ -2547,10 +2553,10 @@ void UIEngine::ui_rt_lab(RenderContext & render_context, ApplicationState & app_
         if (ImGui::CollapsingHeader("Settings", ImGuiTreeNodeFlags_DefaultOpen))
         {
             ImGui::Checkbox("Use RT Lab", reinterpret_cast<bool *>(&render_data.rt_lab_settings.enabled));
-            ImGui::SetItemTooltip("Master switch: replaces the RTGI denoiser with the experimental RT Lab path (diffuse only). RTGI must be enabled.");
+            ImGui::SetItemTooltip("Master switch: replaces the RTGI denoiser with the experimental RT Lab path (diffuse only). Needs Diffuse Global Illumination = Raytraced (Graphics Quality).");
             if (render_data.rt_lab_settings.enabled && !render_data.rtgi_settings.enabled)
             {
-                ImGui::TextDisabled("RTGI is disabled, RT Lab is not running.");
+                ImGui::TextDisabled("Diffuse Global Illumination is not Raytraced, RT Lab is not running.");
             }
             ImGui::Checkbox("Force Full PGI Update", &lab.force_full_pgi_update);
             ImGui::SetItemTooltip("While RT Lab runs (also during its tests), PGI updates every probe every frame (update rate FULL).\n"
@@ -3758,8 +3764,7 @@ void UIEngine::ui_pgi_statistics(RenderContext & render_context)
         char const * const update_rate_name = (pgi.update_rate >= 0 && pgi.update_rate < static_cast<i32>(update_rate_names.size())) ? update_rate_names[pgi.update_rate] : "?";
         ImGui::Text("%d cascades of %d x %d x %d probes (%llu probes), update rate %s", cascade_count, pgi.probe_count.x, pgi.probe_count.y, pgi.probe_count.z,
             static_cast<unsigned long long>(total_probes), update_rate_name);
-        ImGui::Text("Texels: irradiance / radiance %d, visibility %d, trace %d, %u rays per probe", pgi.probe_color_resolution, pgi.probe_visibility_resolution,
-            pgi.probe_trace_resolution, pgi.probe_ray_count);
+        ImGui::Text("Texels: irradiance %d, radiance / visibility / trace %d, %u rays per probe", pgi.probe_irradiance_resolution, pgi.probe_resolution, pgi.probe_ray_count);
 
         ImGui::SeparatorText("Probe usage");
         ImGuiTableFlags const table_flags = ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV;
@@ -3874,8 +3879,8 @@ void UIEngine::ui_pgi_statistics(RenderContext & render_context)
         ImGui::SeparatorText("Memory (persistent probe data)");
         {
             // Texels live in the atlas (per slot), probe info and cell requests stay dense (per probe of the grids).
-            u64 const color_res = static_cast<u64>(pgi.probe_color_resolution);
-            u64 const visibility_res = static_cast<u64>(pgi.probe_visibility_resolution);
+            u64 const color_res = static_cast<u64>(pgi.probe_resolution);
+            u64 const visibility_res = static_cast<u64>(pgi.probe_resolution);
             u64 const color_bytes = 8u * (color_res + 2u) * (color_res + 2u) * 2u; // R16G16B16A16, irradiance + radiance layers, 1 texel border
             u64 const visibility_bytes = 4u * (visibility_res + 2u) * (visibility_res + 2u); // R16G16, 1 texel border
             u64 const cdf_bytes = 4u * color_res * color_res; // ray guiding cdf

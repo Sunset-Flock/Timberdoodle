@@ -84,30 +84,6 @@ float3 unmap_octahedral(float2 v) {
     return normalize(nor);
 }
 
-float2 octa_wrap( float2 v ) {
-    return (1.0 - abs(v.yx)) * (step(0.0.xx, v.xy) * 2.0 - 1.0);
-}
- 
-float2 octa_encode(float3 n) {
-    n /= (abs(n.x) + abs(n.y) + abs(n.z));
-    if (n.z < 0.0) {
-        n.xy = octa_wrap(n.xy);
-    }
-    n.xy = n.xy * 0.5 + 0.5;
-    return n.xy;
-}
-
-float3 octa_decode(float2 f) {
-    f = f * 2.0 - 1.0;
- 
-    // https://twitter.com/Stubbesaurus/status/937994790553227264
-    float3 n = float3( f.x, f.y, 1.0 - abs( f.x ) - abs( f.y ) );
-    float t = clamp(-n.z, 0.0, 1.0);
-    //n.xy += select(n.xy >= 0.0, -t, t);
-    n.xy -= (step(0.0, n.xy) * 2 - 1) * t;
-    return normalize(n);
-}
-
 // Octahedral texel wrapping across the map edges: a texel just outside an edge is the mirrored texel on the other side.
 func octahedral_texel_wrap(int2 index, int resolution) -> int2
 {

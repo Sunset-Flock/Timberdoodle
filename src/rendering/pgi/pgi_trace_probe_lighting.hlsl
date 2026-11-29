@@ -51,14 +51,6 @@ struct PGITraceProbeLightingPush
 
 [[vk::push_constant]] PGITraceProbeLightingPush pgi_trace_probe_lighting_push;
 
-#define PI 3.1415926535897932384626433832795
-
-float rand_normal_dist() {
-    float theta = 2.0 * PI * rand();
-    float rho = sqrt(-2.0 * log(rand()));
-    return rho * cos(theta);
-}
-
 struct RayPayload
 {
     bool hit;
@@ -104,51 +96,31 @@ struct PGILightVisibilityTester : LightVisibilityTesterI
         float3 to_light = point_light.position - material_point.position;
         float3 to_light_dir = normalize(to_light);
 
-        let RAYTRACED_POINT_SHADOWS = false;
-        if (RAYTRACED_POINT_SHADOWS)
-        {        
-            let light_visible = trace_shadow_ray(tlas, material_point.position, point_light.position, material_point.face_normal, incoming_ray);
-            return light_visible ? 1.0f : 0.0f;
-        }
-        else
-        {
-            const float point_norm_dot = dot(material_point.position, to_light_dir);
-            return get_vsm_point_shadow_coarse(
-                push.attach.globals,
-                push.attach.vsm_globals,
-                push.attach.vsm_memory_block.get(),
-                &(push.attach.vsm_point_spot_page_table[0]),
-                push.attach.vsm_point_lights,
-                material_point.normal, 
-                material_point.position,
-                light_index,
-                point_norm_dot);
-        }
+        const float point_norm_dot = dot(material_point.position, to_light_dir);
+        return get_vsm_point_shadow_coarse(
+            push.attach.globals,
+            push.attach.vsm_globals,
+            push.attach.vsm_memory_block.get(),
+            &(push.attach.vsm_point_spot_page_table[0]),
+            push.attach.vsm_point_lights,
+            material_point.normal, 
+            material_point.position,
+            light_index,
+            point_norm_dot);
     }
     float spot_light(MaterialPointData material_point, float3 incoming_ray, uint light_index)
     {
         let push = pgi_trace_probe_lighting_push;
 
-        GPUSpotLight spot_light = globals.scene.spot_lights[light_index];
-
-        let RAYTRACED_POINT_SHADOWS = false;
-        if (RAYTRACED_POINT_SHADOWS)
-        {        
-            let light_visible = trace_shadow_ray(tlas, material_point.position, spot_light.position, material_point.face_normal, incoming_ray);
-            return light_visible ? 1.0f : 0.0f;
-        }
-        else
-        {
-            return get_vsm_spot_shadow_coarse(
-                push.attach.globals,
-                push.attach.vsm_globals,
-                push.attach.vsm_memory_block.get(),
-                &(push.attach.vsm_point_spot_page_table[0]),
-                push.attach.vsm_spot_lights,
-                material_point.normal, 
-                material_point.position,
-                light_index);
-        }
+        return get_vsm_spot_shadow_coarse(
+            push.attach.globals,
+            push.attach.vsm_globals,
+            push.attach.vsm_memory_block.get(),
+            &(push.attach.vsm_point_spot_page_table[0]),
+            push.attach.vsm_spot_lights,
+            material_point.normal, 
+            material_point.position,
+            light_index);
     }
 }
 
@@ -174,8 +146,8 @@ void entry_ray_gen()
     {
         indirect_index = dtid.x / rays_per_probe;
         uint local_index = (dtid.x - indirect_index * rays_per_probe);
-        probe_texel.y = local_index / reg_settings.probe_trace_resolution;
-        probe_texel.x = local_index - reg_settings.probe_trace_resolution * probe_texel.y;
+        probe_texel.y = local_index / reg_settings.probe_resolution;
+        probe_texel.x = local_index - reg_settings.probe_resolution * probe_texel.y;
 
         uint indirect_package = ((uint*)(push.attach.probe_indirections + 1))[indirect_index];
         probe_index = pgi_unpack_indirect_probe(indirect_package);
@@ -187,7 +159,7 @@ void entry_ray_gen()
 
     PGIProbeInfo probe_info = PGIProbeInfo::load(reg_settings, reg_cascade, push.attach.probe_info.get(), probe_index);
 
-    float3 probe_position = pgi_probe_index_to_worldspace(reg_settings, reg_cascade, probe_info, probe_index);
+    float3 probe_position = pgi_probe_index_to_worldspace(reg_cascade, probe_info, probe_index);
 
     uint3 probe_texture_base_index = uint3(pgi_indirect_index_to_ray_tex_offset(reg_settings, indirect_index), 0);
     uint3 probe_texture_index = probe_texture_base_index + uint3(probe_texel, 0);
@@ -198,7 +170,7 @@ void entry_ray_gen()
     // The noise seed is the same for all threads processing a probe: this is important to be able to efficiently
     // reconstruct data between tracing and the probe texel integration / updates.
     float2 probe_uv = pgi_probe_ray_uv(reg_settings, (uint*)(push.attach.probe_ray_cdf), probe_info.atlas_slot, probe_index, frame_index,
-        uint(probe_texel.y * reg_settings.probe_trace_resolution + probe_texel.x));
+        uint(probe_texel.y * reg_settings.probe_resolution + probe_texel.x));
 
     float3 probe_normal = pgi_probe_uv_to_probe_normal(probe_uv);
 
@@ -332,13 +304,6 @@ void entry_closest_hit(inout RayPayload payload, in BuiltInTriangleIntersectionA
         {
             payload.color_depth.a = -RayTCurrent();
         }
-
-        // ShaderDebugLineDraw line;
-        // line.color = float3(2,1,0);
-        // line.coord_space = DEBUG_SHADER_DRAW_COORD_SPACE_WORLDSPACE;
-        // line.start = WorldRayDirection() * RayTCurrent() + WorldRayOrigin();
-        // line.end = WorldRayDirection() * RayTCurrent() + WorldRayOrigin() + tri_point.face_normal * 0.1f;
-        // debug_draw_line(push.attach.globals.debug, line);
     }
     else // Far hits are not shaded fully, instead resample projected probe radiance 
     {

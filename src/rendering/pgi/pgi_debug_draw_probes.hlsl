@@ -46,7 +46,7 @@ func entry_vertex_draw_debug_probes(uint vertex_index : SV_VertexID, uint instan
     position *= 0.03f * reg_cascade.max_visibility_distance;
 
     PGIProbeInfo probe_info = PGIProbeInfo::load(reg_settings, reg_cascade, push.attach.probe_info.get(), probe_index);
-    float3 probe_position = pgi_probe_index_to_worldspace(reg_settings, reg_cascade, probe_info, probe_index);
+    float3 probe_position = pgi_probe_index_to_worldspace(reg_cascade, probe_info, probe_index);
     position += probe_position;
 
     float4x4 viewproj = push.attach.globals.view_camera.view_proj;
@@ -105,9 +105,11 @@ func entry_fragment_draw_debug_probes(DrawDebugProbesVertexToPixel vertToPix) ->
     const bool sampleRadiance = reg_settings.debug_probe_draw_mode == PGI_DEBUG_PROBE_DRAW_MODE_RADIANCE || reg_settings.debug_probe_draw_mode == PGI_DEBUG_PROBE_DRAW_MODE_RADIANCE_REFLECTION;
     
     int3 color_sample_atlas_index = atlas_index;
+    int color_sample_res = reg_settings.probe_irradiance_resolution;
     if (sampleRadiance)
     {
         color_sample_atlas_index.z += reg_settings.probe_atlas_layers;
+        color_sample_res = reg_settings.probe_resolution;
     }
     const bool sample_color_nearest = reg_settings.debug_probe_draw_mode == PGI_DEBUG_PROBE_DRAW_MODE_RADIANCE;
 
@@ -117,7 +119,7 @@ func entry_fragment_draw_debug_probes(DrawDebugProbesVertexToPixel vertToPix) ->
     {
         sample_direction = reflect(view_ray, vertToPix.normal);
     }
-    float4 color_hysteresis = pgi_sample_probe_color(push.attach.globals, reg_settings, sample_direction, push.attach.probe_color.get(), color_sample_atlas_index, sample_color_nearest);
+    float4 color_hysteresis = pgi_sample_probe_color(push.attach.globals, reg_settings, sample_direction, push.attach.probe_color.get(), color_sample_atlas_index, color_sample_res, sample_color_nearest);
     float3 color = color_hysteresis.rgb;
     float hysteresis = color_hysteresis.a;
     float2 visibility = 0.01f * pgi_sample_probe_visibility(push.attach.globals, reg_settings, vertToPix.normal, push.attach.probe_visibility.get(), atlas_index);
@@ -125,8 +127,8 @@ func entry_fragment_draw_debug_probes(DrawDebugProbesVertexToPixel vertToPix) ->
     float mean2 = visibility.y;
 
     float2 uv = pgi_probe_normal_to_probe_uv(vertToPix.normal);
-    float2 depth_texel = floor(uv * reg_settings.probe_visibility_resolution) * rcp(reg_settings.probe_visibility_resolution);
-    float2 color_texel = floor(uv * reg_settings.probe_color_resolution) * rcp(reg_settings.probe_color_resolution);
+    float2 depth_texel = floor(uv * reg_settings.probe_resolution) * rcp(reg_settings.probe_resolution);
+    float2 color_texel = floor(uv * color_sample_res) * rcp(color_sample_res);
 
     float exposure = deref(push.attach.globals).exposure;
     color *= exposure;
