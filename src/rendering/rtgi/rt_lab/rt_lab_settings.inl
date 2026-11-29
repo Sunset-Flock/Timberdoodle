@@ -208,15 +208,6 @@ struct RtLabSettings
     daxa_f32 sh_guide_statistical_strength; // RT_LAB_SH_GUIDE_STATISTICAL
     daxa_f32 sh_guide_directional_variance_strength; // RT_LAB_SH_GUIDE_DIRECTIONAL_VARIANCE
 
-    // == Neural affinity (rendering/rtgi/rt_lab/neural, weights in RtLabState::neural) ==
-    // The a-trous passes weight every tap with a learned similarity of per pixel latents (the geometric edge stopping stays, no lab guide applies)
-    // Needs temporal + a-trous (not with the progressive history) and loaded weights. Graph shape:
-    // neural_enabled. neural_target_samples = the target samples of the neural a-trous passes.
-    daxa_i32 neural_enabled;
-    daxa_i32 neural_use_coopvec; // tensor cores (VK_NV_cooperative_vector) when the device has them
-    daxa_i32 neural_use_half;    // f16 network math (radiometric work stays f32)
-    daxa_f32 neural_target_samples;
-
     // Set by the CPU for single frames (convergence error estimate phase starts): the temporal pass treats every pixel
     // as disoccluded. Not part of the presets.
     daxa_i32 reset_history;

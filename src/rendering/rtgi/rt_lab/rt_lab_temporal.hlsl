@@ -892,41 +892,6 @@ func entry_rt_lab_temporal(uint2 dtid : SV_DispatchThreadID)
         push.attach.cocg_accumulated.get()[dtid] = float4(cocg, accumulated.a, 0.0f);
     }
 
-    // Squared moments of the ray SH (sq, neural training data): the per pixel mean of Y^2, Co^2, Cg^2 over this frame's rays blended into the
-    // reprojected moments with the color's blend factor (bilinear, same weights as the SH-Y). The history rescale scales radiance, squares by r^2.
-    if (push.sq_bound != 0u)
-    {
-        float3 new_sq = float3(0.0f, 0.0f, 0.0f);
-        const uint2 sq_alloc = push.attach.ray_alloc.get()[dtid];
-        for (uint k = 0u; k < sq_alloc.y; ++k)
-        {
-            const RtLabRay ray = push.attach.rays[sq_alloc.x + k];
-            float4 ray_sh_y;
-            float2 ray_cocg;
-            radiance_to_y_co_cg_sh(ray.radiance, uncompress_normal_octahedral_32(ray.direction), ray_sh_y, ray_cocg);
-            new_sq += float3(ray_sh_y.w * ray_sh_y.w, ray_cocg.x * ray_cocg.x, ray_cocg.y * ray_cocg.y);
-        }
-        if (sq_alloc.y > 0u)
-        {
-            new_sq /= float(sq_alloc.y);
-        }
-        float3 sq = new_sq;
-        if (has_history)
-        {
-            float3 reprojected_sq = float3(0.0f, 0.0f, 0.0f);
-            [unroll] for (uint i = 0u; i < 4u; ++i)
-            {
-                if (weights[i] > 0.0f)
-                {
-                    const float3 tap_sq = push.attach.sq_history.get()[int2(bilinear.origin) + int2(i & 1u, i >> 1u)].xyz;
-                    reprojected_sq += (all(isfinite(tap_sq)) ? tap_sq : new_sq) * weights[i];
-                }
-            }
-            sq = lerp(reprojected_sq / weight_sum * square(gradient_rescale), new_sq, blend);
-        }
-        push.attach.sq_accumulated.get()[dtid] = float4(sq, 0.0f);
-    }
-
     // SH second moments (sh_m2, sh_m2b): this frame's weighted moments of the light direction distribution blended into the
     // reprojected ones with the color's blend factor (bilinear, same weights as the SH-Y). The radiance rescale of the histories
     // scales Y x d d^T linearly and Y^2 squared.

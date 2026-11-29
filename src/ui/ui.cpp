@@ -231,7 +231,7 @@ namespace
         {
             compare = nullptr; // B did not record this metric
         }
-        char const * const preset_names[RT_LAB_PRESET_COUNT] = {"Progressive", "Custom", "Neural"};
+        char const * const preset_names[RT_LAB_PRESET_COUNT] = {"Progressive", "Custom"};
         ImGui::TextDisabled("%i frames, %s preset, %u tiles, instability window %i frames",
             m.frames, preset_names[std::clamp(m.preset, 0, RT_LAB_PRESET_COUNT - 1)], m.denominator[metric], m.window);
         ImGui::SliderInt("Max Frames (viewer)", &ui.view_max_frames, 0, std::max(m.frames, compare != nullptr ? compare->frames : 0));
@@ -2641,42 +2641,11 @@ void UIEngine::ui_rt_lab(RenderContext & render_context, ApplicationState & app_
             ImGui::Checkbox("Force Full PGI Update", &lab.force_full_pgi_update);
             ImGui::SetItemTooltip("While RT Lab runs (also during its tests), PGI updates every probe every frame (update rate FULL).\n"
                                   "Unchecked: the PGI settings' own update rate (restored when this turns off).");
-            // Neural affinity (rendering/rtgi/rt_lab/neural): the settings tab of a preset (the weights are shared).
-            auto lab_neural_settings = [&](RtLabSettings & settings)
-            {
-                ImGui::PushID("neural affinity");
-                ImGui::Checkbox("Enabled", reinterpret_cast<bool *>(&settings.neural_enabled));
-                ImGui::SetItemTooltip("The a-trous passes weight every tap with exp(-|f_center - f_tap|^2), f = a latent feature vector\n"
-                                      "a small network predicts per pixel (temporal output, raw samples, ray length, geometry), times the geometric\n"
-                                      "edge stopping (plane distance, normal). None of the lab's guides applies. Needs temporal + a-trous (smart history) and trained weights. Graph shape.\n"
-                                      "Everything lives in src/rendering/rtgi/rt_lab/neural (train/ = the SlangPy trainer).");
-                ImGui::Checkbox("Tensor Cores (CoopVec)", reinterpret_cast<bool *>(&settings.neural_use_coopvec));
-                ImGui::SetItemTooltip(rt_lab_neural_coopvec_supported(render_context.gpu_context->device) ? "Latent MLP on the tensor cores (VK_NV_cooperative_vector, f16)." : "Not supported by this GPU / driver: the plain shader loops run.");
-                ImGui::SliderFloat("Target Samples", &settings.neural_target_samples, 1000.0f, 10000000.0f, "%.0f", ImGuiSliderFlags_Logarithmic);
-                ImGui::SetItemTooltip("Ring budget of the neural a-trous passes: taps are accepted ring by ring until this many effective samples are gathered.");
-                ImGui::Checkbox("F16 Network Math", reinterpret_cast<bool *>(&settings.neural_use_half));
-                ImGui::SetItemTooltip("MLP, latents, distance and weighting functions in half precision (radiometric work stays f32).");
-                char path_buffer[260] = {};
-                std::string const path_text = lab.neural.weights_path.string();
-                std::strncpy(path_buffer, path_text.c_str(), sizeof(path_buffer) - 1);
-                if (ImGui::InputText("Weights", path_buffer, sizeof(path_buffer), ImGuiInputTextFlags_EnterReturnsTrue))
-                {
-                    lab.neural.weights_path = path_buffer;
-                }
-                ImGui::SameLine();
-                if (ImGui::Button("Reload"))
-                {
-                    lab.neural.weights_loaded = false;
-                    lab.neural.loaded_path = std::filesystem::path{};
-                }
-                ImGui::TextDisabled(lab.neural.weights_loaded ? "%u parameters loaded." : "No weights loaded.", lab.neural.param_count);
-                ImGui::PopID();
-            };
-            char const * const preset_names[RT_LAB_PRESET_COUNT] = {"Progressive", "Custom", "Neural"};
+            char const * const preset_names[RT_LAB_PRESET_COUNT] = {"Progressive", "Custom"};
             ImGui::BeginDisabled(testing);
             ImGui::Combo("Active Preset", &lab.active_preset, preset_names, RT_LAB_PRESET_COUNT);
             ImGui::EndDisabled();
-            ImGui::SetItemTooltip("Progressive: reference (full res, fp32 long history, 2 tight a-trous passes).\nCustom: the settings under test.\nNeural: like Custom, with the learned neural affinity a-trous (its Neural Affinity tab).");
+            ImGui::SetItemTooltip("Progressive: reference (full res, fp32 long history, 2 tight a-trous passes).\nCustom: the settings under test.");
 
             // Both presets, each editable with its own reset.
             for (i32 p = 0; p < RT_LAB_PRESET_COUNT; ++p)
@@ -2695,11 +2664,6 @@ void UIEngine::ui_rt_lab(RenderContext & render_context, ApplicationState & app_
                         if (ImGui::BeginTabItem("Settings"))
                         {
                             lab_preset_settings(lab.presets[p], p);
-                            ImGui::EndTabItem();
-                        }
-                        if (ImGui::BeginTabItem("Neural Affinity"))
-                        {
-                            lab_neural_settings(lab.presets[p]);
                             ImGui::EndTabItem();
                         }
                         ImGui::EndTabBar();
@@ -2834,7 +2798,7 @@ void UIEngine::ui_rt_lab(RenderContext & render_context, ApplicationState & app_
         if (analysis_open && ImGui::CollapsingHeader("Test", ImGuiTreeNodeFlags_DefaultOpen))
         {
             RtLabTestSetup & setup = lab.test;
-            char const * const preset_names[RT_LAB_PRESET_COUNT] = {"Progressive", "Custom", "Neural"};
+            char const * const preset_names[RT_LAB_PRESET_COUNT] = {"Progressive", "Custom"};
             ImGui::BeginDisabled(testing);
             ImGui::TextDisabled("Tests the active preset (%s) from a reset, camera locked.", preset_names[std::clamp(lab.active_preset, 0, RT_LAB_PRESET_COUNT - 1)]);
             ImGui::SliderInt("Frames", &setup.frames, 16, 4096);

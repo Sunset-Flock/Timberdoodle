@@ -7,7 +7,6 @@
 
 #include "../../scene_renderer_context.hpp"
 #include "../rtgi.hpp" // TasksRtgiInfo / TasksRtgiMainResult: RT Lab is a drop-in replacement for tasks_rtgi_main
-#include "neural/rt_lab_neural.hpp"
 
 ///
 /// RT Lab: experimental diffuse RTGI path, selected instead of the RTGI denoiser by rt_lab_settings.enabled.

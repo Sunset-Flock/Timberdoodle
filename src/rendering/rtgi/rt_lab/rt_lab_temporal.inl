@@ -59,10 +59,6 @@ DAXA_TH_IMAGE_TYPED(SAMPLE, daxa::Texture2DIndex<daxa_f32vec4>, sh_m2_history)
 DAXA_TH_IMAGE_TYPED(WRITE, daxa::RWTexture2DIndex<daxa_f32vec4>, sh_m2_accumulated)
 DAXA_TH_IMAGE_TYPED(SAMPLE, daxa::Texture2DIndex<daxa_f32vec4>, sh_m2b_history)
 DAXA_TH_IMAGE_TYPED(WRITE, daxa::RWTexture2DIndex<daxa_f32vec4>, sh_m2b_accumulated)
-// Neural training data (push.sq_bound, only while a neural dump runs): the per pixel (not blurred) mean of the squared ray Y, Co, Cg (.xyz, f32: Y is in
-// RTGI_RADIANCE_SCALE units, its square overflows f16), reprojected + blended like the SH-Y (the first moments). .w unused.
-DAXA_TH_IMAGE_TYPED(SAMPLE, daxa::Texture2DIndex<daxa_f32vec4>, sq_history)
-DAXA_TH_IMAGE_TYPED(WRITE, daxa::RWTexture2DIndex<daxa_f32vec4>, sq_accumulated)
 // Distribution guide (RtLabSettings::distribution_guide_mode, push.dist_mode, null when off): the per pixel body / tail mixture of
 // x = log(1 + luma / floor), reprojected with the color's weights. A: (body mean, body variance, perceptual mean of all samples (the
 // tail thresholds hang on it), body sample count), B: (tail fraction p, tail mean, tail variance, tail sample count). Body count < 1 = no state.
@@ -89,7 +85,6 @@ struct RtLabTemporalPush
     daxa_u32 anti_lag_bound;    // coarse_anti_lag is bound
     daxa_u32 moments_bound;       // moments_history / moments are bound
     daxa_u32 sh_m2_bound;         // sh_m2_history / sh_m2_accumulated are bound
-    daxa_u32 sq_bound;            // sq_history / sq_accumulated are bound
     daxa_u32 color_pass;          // 1 = the color accumulation step (lab_prefiltered is the new sample), 0 = the statistics step (the raw rays)
     daxa_u32 dist_mode;           // dist_* images are bound: RT_LAB_DISTRIBUTION_* (0 = not bound)
     daxa_u32 gradient2_bound;     // gradient2 is bound

@@ -138,8 +138,6 @@ namespace RenderTimes
                 "ANTI_LAG_BLUR_H",
                 "ANTI_LAG_BLUR_V",
                 "RAY_FILTER",
-                "NEURAL_LATENT",
-                "NEURAL_RAY_STATS",
                 "LAB2_RESET",
                 "LAB2_QUERY",
                 "LAB2_CELL_PREPARE",

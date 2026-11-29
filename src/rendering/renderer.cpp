@@ -282,10 +282,6 @@ void Renderer::compile_pipelines(ThreadPool & in_thread_pool)
         {rt_lab_temporal_compile_info()},
         {rt_lab_blur_compile_info()},
         {rt_lab_atrous_compile_info()},
-        {rt_lab_neural_latent_compile_info()},
-        {rt_lab_neural_atrous_compile_info()},
-        {rt_lab_neural_dump_compile_info()},
-        {rt_lab_neural_ray_stats_compile_info()},
         {rt_lab_resolve_compile_info()},
         {rt_lab_convergence_capture_compile_info()},
         {rt_lab_convergence_analyze_compile_info()},
@@ -340,24 +336,6 @@ void Renderer::compile_pipelines(ThreadPool & in_thread_pool)
         {raymarch_clouds_debug_compile_info()},
         {compose_clouds_compile_info()},
     };
-    // Neural affinity pipeline variants (feature set x precision, rt_lab_neural_variant); tensor core entries only with VK_NV_cooperative_vector.
-    // Feature masks of the trained networks the engine can run: plain 3x3 statistics (0), 5x5 window (1), no guide inputs (2), no guide inputs + ray length 3x3 (6), lite raw (32).
-    for (u32 feature_mask : {0u, RT_LAB_NEURAL_FEATURE_WINDOW, RT_LAB_NEURAL_FEATURE_NO_GUIDE_INPUTS,
-             RT_LAB_NEURAL_FEATURE_NO_GUIDE_INPUTS | RT_LAB_NEURAL_FEATURE_RAYLENGTH3, RT_LAB_NEURAL_FEATURE_LITE})
-    {
-        for (bool half : {false, true})
-        {
-            if (feature_mask != 0 || half)
-            {
-                computes.push_back({rt_lab_neural_variant(rt_lab_neural_latent_compile_info(), feature_mask, half)});
-            }
-            if (rt_lab_neural_coopvec_supported(gpu_context->device))
-            {
-                computes.push_back({rt_lab_neural_variant(rt_lab_neural_latent_coopvec_compile_info(), feature_mask, half)});
-            }
-        }
-    }
-    computes.push_back({rt_lab_neural_variant(rt_lab_neural_atrous_compile_info(), 0u, true)});
     std::vector<daxa::RayTracingPipelineCompileInfo2> ray_tracings = {
         {pgi_trace_probe_lighting_pipeline_compile_info()},
         {reference_path_trace_rt_pipeline_info()},
@@ -640,7 +618,6 @@ auto Renderer::create_main_task_graph() -> daxa::TaskGraph
     render_context->rt_lab.probe.built = render_context->rt_lab.probe.enabled;
     render_context->rt_lab.analysis.stats_built = render_context->rt_lab.analysis.stats_enabled;
     render_context->rt_lab.analysis.picker_built = std::any_of(render_context->rt_lab.analysis.pickers.begin(), render_context->rt_lab.analysis.pickers.end(), [](auto const & p) { return p.active; });
-    rt_lab_neural_record_built(render_context->render_data.rt_lab_settings, render_context->rt_lab.neural);
     TaskGraph tg{{
         .device = this->gpu_context->device,
         .swapchain = this->gpu_context->swapchain,

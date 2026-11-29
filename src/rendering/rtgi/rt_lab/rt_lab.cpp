@@ -86,14 +86,10 @@ auto rt_lab_default_settings(RtLabPreset preset) -> RtLabSettings
             .sh_guide_cross_strength       = 1.0f,
             .sh_guide_statistical_strength = 1.0f,
             .sh_guide_directional_variance_strength = 1.0f,
-            .neural_enabled                = 0,
-            .neural_use_coopvec            = 1,
-            .neural_use_half               = 0,
-            .neural_target_samples         = 1000000.0f,
             .reset_history                 = 0,
         };
     }
-    // Custom: full res, short fp16 history + spatial. Neural: the same with the neural affinity a-trous.
+    // Custom: full res, short fp16 history + spatial.
     RtLabSettings settings = RtLabSettings{
         .enabled                       = 0,
         .half_res                      = 0,
@@ -143,13 +139,8 @@ auto rt_lab_default_settings(RtLabPreset preset) -> RtLabSettings
         .sh_guide_cross_strength       = 1.0f,
         .sh_guide_statistical_strength = 1.0f,
         .sh_guide_directional_variance_strength = 1.0f,
-        .neural_enabled                = 0,
-        .neural_use_coopvec            = 1,
-        .neural_use_half               = 0,
-        .neural_target_samples         = 1000000.0f,
         .reset_history                 = 0,
     };
-    settings.neural_enabled = preset == RT_LAB_PRESET_NEURAL ? 1 : 0;
     settings.coarse_anti_lag_soft_floor = 0.1f;
     settings.coarse_anti_lag_spring_min = 0.15f;
     settings.coarse_anti_lag_spring_range = 3.0f;
@@ -236,7 +227,6 @@ void rt_lab_destroy(RenderContext & render_context)
     rt_lab_analysis_destroy(render_context);
     rt_lab2_probe_destroy(render_context);
     rt_lab2_stats_destroy(render_context);
-    rt_lab_neural_destroy(render_context);
 }
 
 // == Convergence measurement analytics ==
@@ -475,10 +465,6 @@ static auto rt_lab_settings_to_json(RtLabSettings const & s) -> nlohmann::json
         {"sh_guide_cross_strength", s.sh_guide_cross_strength},
         {"sh_guide_statistical_strength", s.sh_guide_statistical_strength},
         {"sh_guide_directional_variance_strength", s.sh_guide_directional_variance_strength},
-        {"neural_enabled", s.neural_enabled},
-        {"neural_use_coopvec", s.neural_use_coopvec},
-        {"neural_use_half", s.neural_use_half},
-        {"neural_target_samples", s.neural_target_samples},
         {"restir_enabled", s.restir_enabled},
         {"retir_enabled", s.retir_enabled},
         {"denoiser", s.denoiser},
@@ -546,10 +532,6 @@ static auto rt_lab_settings_from_json(nlohmann::json const & j) -> RtLabSettings
     s.sh_guide_cross_strength = j.value("sh_guide_cross_strength", sh_guide_strength);
     s.sh_guide_statistical_strength = j.value("sh_guide_statistical_strength", sh_guide_strength);
     s.sh_guide_directional_variance_strength = j.value("sh_guide_directional_variance_strength", 1.0f);
-    s.neural_enabled = j.value("neural_enabled", 0);
-    s.neural_use_coopvec = j.value("neural_use_coopvec", 1);
-    s.neural_use_half = j.value("neural_use_half", 0);
-    s.neural_target_samples = j.value("neural_target_samples", 1000000.0f);
     s.restir_enabled = j.value("restir_enabled", 0);
     s.retir_enabled = j.value("retir_enabled", 0);
     s.denoiser = j.value("denoiser", RT_LAB_DENOISER_CLASSIC);
@@ -1341,7 +1323,7 @@ static void rt_lab_test_collect(RenderContext & render_context)
             run = std::max(run, number);
         }
     }
-    char const * const preset_names[RT_LAB_PRESET_COUNT] = {"progressive", "custom", "neural"};
+    char const * const preset_names[RT_LAB_PRESET_COUNT] = {"progressive", "custom"};
     lab.results.push_back(RtLabResult{
         .name = fmt::format("run {} {}", run + 1, preset_names[std::clamp(m.preset, 0, RT_LAB_PRESET_COUNT - 1)]),
         .loaded = true,
@@ -1734,10 +1716,6 @@ auto rt_lab_frame_update(RenderContext & render_context) -> bool
     {
         lab.rebuild_requested = true; // graph shape: RT Lab 4 on / off, cell weight mode
     }
-    if (rt_lab_neural_frame_update(render_context)) // after the preset is applied: it reads the neural settings
-    {
-        lab.rebuild_requested = true; // graph shape: neural passes / dump
-    }
     bool const force_rebuild = lab.rebuild_requested;
     lab.rebuild_requested = false;
     render_data.rt_lab_settings.reset_history = resets && lab.phase_frame == 0 ? 1 : 0;
@@ -1954,14 +1932,13 @@ static void rt_lab_anti_lag_blur_callback(daxa::TaskInterface ti, RenderContext 
     rt_lab_dispatch(ti, render_context, push, vertical ? AT.history : AT.blur_dst, RT_LAB_ANTI_LAG_X, render_time, rt_lab_anti_lag_blur_compile_info().name);
 }
 
-static void rt_lab_temporal_callback(daxa::TaskInterface ti, RenderContext * render_context, bool split_enabled, bool sh_enabled, bool anti_lag_bound, bool moments_bound, bool sh_m2_bound, bool sq_bound, i32 distribution_mode, bool color_pass, bool gradient2_bound)
+static void rt_lab_temporal_callback(daxa::TaskInterface ti, RenderContext * render_context, bool split_enabled, bool sh_enabled, bool anti_lag_bound, bool moments_bound, bool sh_m2_bound, i32 distribution_mode, bool color_pass, bool gradient2_bound)
 {
     auto const & AT = RtLabTemporalH::Info::AT;
     RtLabTemporalPush push = {};
     push.color_pass = color_pass ? 1u : 0u;
     push.dist_mode = static_cast<u32>(distribution_mode);
     push.sh_m2_bound = sh_m2_bound ? 1u : 0u;
-    push.sq_bound = sq_bound ? 1u : 0u;
     push.moments_bound = moments_bound ? 1u : 0u;
     push.anti_lag_bound = anti_lag_bound ? 1u : 0u;
     push.split_enabled = split_enabled ? 1u : 0u;
@@ -2223,9 +2200,8 @@ static auto rt_lab_main_impl(TasksRtgiInfo const & info, RtLab3Stage const * res
     // Two temporal accumulation steps (a-trous mode with temporal): the STATISTICS step (the temporal pass above: mean, variance, distribution state, SH, ...) accumulates
     // the RAW rays and runs first, its images are the guides of every filter pass; the first a-trous pass then filters this frame's raw rays under those guides, the COLOR
     // step accumulates that filtered frame into its own history, and the remaining a-trous passes filter the accumulated color. Nothing filtered goes back into a
-    // history. (The neural a-trous keeps the single accumulation step.)
-    bool const separate_color = settings.temporal_enabled != 0 && settings.spatial_enabled != 0 && settings.spatial_mode == 1 &&
-                                !(rt_lab_neural_active(settings, lab_state.neural) && !progressive);
+    // history.
+    bool const separate_color = settings.temporal_enabled != 0 && settings.spatial_enabled != 0 && settings.spatial_mode == 1;
     daxa::TaskImageView color_history_previous = daxa::NullTaskImage;
     daxa::TaskImageView color_history_current = daxa::NullTaskImage;
     if (separate_color)
@@ -2262,7 +2238,7 @@ static auto rt_lab_main_impl(TasksRtgiInfo const & info, RtLab3Stage const * res
     }
     // Pixel telemetry (rt_lab_telemetry.hpp) needs the ray lengths (the lab itself does not use them).
     bool const telemetry = !restir && render_context.rt_lab.telemetry.enabled && !render_context.rt_lab.telemetry.buffer.id().is_empty();
-    // The SH guide of the spatial filter was removed: no SH images / second moments for it (the neural dump still has its own SH images).
+    // The SH guide of the spatial filter was removed: no SH images / second moments for it.
     bool const sh_guide = false;
     // Directional variance SH guide: the second moments of the light direction distribution.
     bool const sh_variance_guide = sh_guide && (settings.sh_guide_mode & RT_LAB_SH_GUIDE_MODE_MASK) == RT_LAB_SH_GUIDE_DIRECTIONAL_VARIANCE;
@@ -2576,12 +2552,9 @@ static auto rt_lab_main_impl(TasksRtgiInfo const & info, RtLab3Stage const * res
     daxa::TaskImageView lab_distribution_tail = daxa::NullTaskImage; // distribution guide tail state B (current), null when off
     daxa::TaskImageView lab_sh_y = daxa::NullTaskImage;
     daxa::TaskImageView lab_cocg = daxa::NullTaskImage;
-    daxa::TaskImageView lab_sq = daxa::NullTaskImage;
     daxa::TaskImageView lab_sh_m2 = daxa::NullTaskImage;
     daxa::TaskImageView lab_sh_m2b = daxa::NullTaskImage;
 
-    // A neural dump (training data v3) needs the temporal SH-Y + CoCg and the squared moments of Y, Co, Cg.
-    bool const neural_dump_sh = !restir && lab_state.neural.dump.enabled && settings.temporal_enabled != 0;
     bool const sh_images_bound = sh_guide; // the blur passes read lab_sh_y / lab_cocg
     if (settings.temporal_enabled)
     {
@@ -2595,9 +2568,7 @@ static auto rt_lab_main_impl(TasksRtgiInfo const & info, RtLab3Stage const * res
         daxa::TaskImageView sh_m2_accumulated = daxa::NullTaskImage;
         daxa::TaskImageView sh_m2b_history = daxa::NullTaskImage;
         daxa::TaskImageView sh_m2b_accumulated = daxa::NullTaskImage;
-        daxa::TaskImageView sq_history = daxa::NullTaskImage;
-        daxa::TaskImageView sq_accumulated = daxa::NullTaskImage;
-        if (sh_guide || neural_dump_sh)
+        if (sh_guide)
         {
             auto sh_y = create_history_image({
                 .format = history_format,
@@ -2617,19 +2588,6 @@ static auto rt_lab_main_impl(TasksRtgiInfo const & info, RtLab3Stage const * res
             cocg_accumulated = cocg.current();
             lab_sh_y = sh_y_accumulated;
             lab_cocg = cocg_accumulated;
-            if (neural_dump_sh)
-            {
-                // fp32 always: Y^2 (radiance is in RTGI_RADIANCE_SCALE units) overflows fp16.
-                auto sq = create_history_image({
-                    .format = daxa::Format::R32G32B32A32_SFLOAT,
-                    .size = lab_size,
-                    .lifetime_type = daxa::TaskResourceLifetimeType::PERSISTENT_DOUBLE_BUFFER,
-                    .name = progressive ? "rt_lab_sq_progressive_persistent" : "rt_lab_sq_smart_persistent",
-                });
-                sq_history = sq.previous();
-                sq_accumulated = sq.current();
-                lab_sq = sq_accumulated;
-            }
             if (sh_variance_guide)
             {
                 // fp32 always: Y^2 (radiance is in RTGI_RADIANCE_SCALE units) overflows fp16 (65504) for any bright pixel.
@@ -2835,8 +2793,6 @@ static auto rt_lab_main_impl(TasksRtgiInfo const & info, RtLab3Stage const * res
                 .sh_m2_accumulated = sh_m2_accumulated,
                 .sh_m2b_history = sh_m2b_history,
                 .sh_m2b_accumulated = sh_m2b_accumulated,
-                .sq_history = sq_history,
-                .sq_accumulated = sq_accumulated,
                 .dist_a_history = dist_a_history,
                 .dist_a = dist_a_accumulated,
                 .dist_b_history = dist_b_history,
@@ -2846,8 +2802,8 @@ static auto rt_lab_main_impl(TasksRtgiInfo const & info, RtLab3Stage const * res
                 .lab_prefiltered = daxa::NullTaskImage,
                 .gradient2 = gradient2,
             })
-            .executes(rt_lab_temporal_callback, &render_context, settings.split_history_enabled != 0 && !separate_color, sh_guide || neural_dump_sh,
-                coarse_anti_lag != daxa::NullTaskImage, moments_accumulated != daxa::NullTaskImage, sh_variance_guide, neural_dump_sh, std::min(settings.distribution_guide_mode, RT_LAB_DISTRIBUTION_LOGNORMAL), false,
+            .executes(rt_lab_temporal_callback, &render_context, settings.split_history_enabled != 0 && !separate_color, sh_guide,
+                coarse_anti_lag != daxa::NullTaskImage, moments_accumulated != daxa::NullTaskImage, sh_variance_guide, std::min(settings.distribution_guide_mode, RT_LAB_DISTRIBUTION_LOGNORMAL), false,
                 gradient2 != daxa::NullTaskImage));
         lab_diffuse = temporal_output;
 
@@ -2894,8 +2850,6 @@ static auto rt_lab_main_impl(TasksRtgiInfo const & info, RtLab3Stage const * res
                         .sh_m2_accumulated = daxa::NullTaskImage,
                         .sh_m2b_history = daxa::NullTaskImage,
                         .sh_m2b_accumulated = daxa::NullTaskImage,
-                        .sq_history = daxa::NullTaskImage,
-                        .sq_accumulated = daxa::NullTaskImage,
                         .dist_a_history = daxa::NullTaskImage,
                         .dist_a = daxa::NullTaskImage,
                         .dist_b_history = daxa::NullTaskImage,
@@ -2906,74 +2860,10 @@ static auto rt_lab_main_impl(TasksRtgiInfo const & info, RtLab3Stage const * res
                         .gradient2 = gradient2,
                     })
                     .executes(rt_lab_temporal_callback, &render_context, settings.split_history_enabled != 0, false, coarse_anti_lag != daxa::NullTaskImage,
-                        false, false, false, 0, true, gradient2 != daxa::NullTaskImage));
+                        false, false, 0, true, gradient2 != daxa::NullTaskImage));
             };
         }
 
-    }
-
-    // Neural affinity (neural/rt_lab_neural.hpp): the tested (non progressive) preset's a-trous passes weight their taps with a
-    // learned similarity of per pixel latents. Needs temporal + a-trous and the loaded weights.
-    bool const neural = rt_lab_neural_active(settings, lab_state.neural) && !progressive && settings.temporal_enabled != 0 && settings.spatial_enabled != 0 &&
-                        settings.spatial_mode == 1 && lab_variance != daxa::NullTaskImage;
-    daxa::TaskImageView neural_latent = daxa::NullTaskImage;
-    daxa::TaskImageView neural_affinity = daxa::NullTaskImage;
-    if (neural)
-    {
-        neural_affinity = info.tg.create_task_image({
-            .format = daxa::Format::R32G32B32A32_UINT,
-            .size = lab_size,
-            .name = "rt_lab_neural_affinity",
-        });
-        auto latent = create_history_image({
-            .format = daxa::Format::R32G32B32A32_UINT,
-            .size = lab_size,
-            .lifetime_type = daxa::TaskResourceLifetimeType::PERSISTENT_DOUBLE_BUFFER,
-            .name = "rt_lab_neural_latent_persistent",
-        });
-        // Lite feature set: the full res detail normal (its ray length input is zero: the lab does not accumulate ray lengths any more).
-        daxa::TaskImageView neural_ray_capped = daxa::NullTaskImage;
-        daxa::TaskImageView neural_detail_normal = daxa::NullTaskImage;
-        if (lab_state.neural.feature_mask & RT_LAB_NEURAL_FEATURE_LITE)
-        {
-            neural_detail_normal = settings.half_res ? daxa::NullTaskImage : info.view_camera_detail_normal_image;
-        }
-        rt_lab_neural_add_latent_task(info.tg, render_context,
-            RtLabNeuralLatentViews{
-                .lab_depth = lab_depth.current(),
-                .lab_face_normal = lab_face_normal.current(),
-                .lab_depth_history = lab_depth.previous(),
-                .lab_face_normal_history = lab_face_normal.previous(),
-                .accumulated = lab_diffuse,
-                .lab_raw_diffuse = lab_raw_diffuse,
-                .lab_variance = lab_variance,
-                .lab_ray_length = daxa::NullTaskImage,
-                .detail_normal = neural_detail_normal,
-                .ray_capped = neural_ray_capped,
-                .latent_history = latent.previous(),
-                .latent = latent.current(),
-                .affinity = neural_affinity,
-            });
-        neural_latent = latent.current();
-    }
-    if (lab_state.neural.dump.enabled && settings.temporal_enabled != 0 && lab_variance != daxa::NullTaskImage && !lab_state.neural.dump.buffer.id().is_empty())
-    {
-        rt_lab_neural_add_dump_task(info.tg, render_context,
-            RtLabNeuralDumpViews{
-                .lab_depth = lab_depth.current(),
-                .lab_face_normal = lab_face_normal.current(),
-                .accumulated = lab_diffuse,
-                .lab_raw_diffuse = lab_raw_diffuse,
-                .lab_variance = lab_variance,
-                .lab_ray_length = daxa::NullTaskImage,
-                .lab_sh_y = lab_sh_y,
-                .lab_cocg = lab_cocg,
-                .lab_sq = lab_sq,
-                .detail_normal = settings.half_res ? daxa::NullTaskImage : info.view_camera_detail_normal_image,
-                .half_res_albedo = info.view_cam_half_res_albedo_metalness,
-                .ray_alloc = ray_alloc,
-                .ray_lengths = daxa::NullTaskBuffer,
-            });
     }
 
     daxa::TaskImageView probe_temporal = lab_diffuse; // temporal output (before the spatial passes)
@@ -3023,24 +2913,7 @@ static auto rt_lab_main_impl(TasksRtgiInfo const & info, RtLab3Stage const * res
                     .lab_sh_m2b = sh_variance_guide ? lab_sh_m2b : daxa::NullTaskImage,
                     .lab_guide_mean = prefilter_pass ? history_current : daxa::NullTaskImage,
                 });
-            if (atrous && neural)
-            {
-                rt_lab_neural_add_atrous_task(info.tg, render_context,
-                    RtLabNeuralAtrousViews{
-                        .lab_depth = lab_depth.current(),
-                        .lab_face_normal = lab_face_normal.current(),
-                        .src = src,
-                        .dst = dst,
-                        .split_src = split_src,
-                        .split_dst = split_dst,
-                        .lab_variance = lab_variance,
-                        .latent = neural_latent,
-                        .affinity = neural_affinity,
-                        .history_feedback = daxa::NullTaskImage,
-                    },
-                    pass, split_enabled);
-            }
-            else if (atrous)
+            if (atrous)
             {
                 info.tg.add_task(std::move(task).executes(rt_lab_atrous_callback, &render_context, pass, split_enabled && !prefilter_pass, lab_variance != daxa::NullTaskImage, sh_images_bound, sh_variance_guide, lab_distribution != daxa::NullTaskImage, lab_distribution_low != daxa::NullTaskImage, prefilter_pass, separate_color ? 1u : 0u));
             }
