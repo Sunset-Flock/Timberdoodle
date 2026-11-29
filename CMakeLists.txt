@@ -59,7 +59,6 @@ add_executable(${PROJECT_NAME}
     "src/rendering/rtgi/rt_lab/rt_lab_probe.cpp"
     "src/rendering/rtgi/rt_lab/rt_lab_gradient_oct.cpp"
     "src/rendering/rtgi/rt_lab/rt_lab_analysis.cpp"
-    "src/rendering/rtgi/rt_lab/neural/rt_lab_neural.cpp"
 )
 
 if(TIDO_ENABLE_UTILS_VDB_LOADER)
