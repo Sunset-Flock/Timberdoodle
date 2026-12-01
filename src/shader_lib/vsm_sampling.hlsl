@@ -71,7 +71,7 @@ float get_vsm_point_shadow(
     float sum = 0.0;
 
     // PCF filter rotation: rand() must be seeded by the CALLER (no seeding here, so callers that must reproduce the
-    // result, like the RT Lab temporal gradient re-trace, can).
+    // result can).
 
     for(int sample = 0; sample < PCF_NUM_SAMPLES; sample++)
     {
@@ -245,7 +245,7 @@ float get_vsm_spot_shadow(
     float sum = 0.0;
 
     // PCF filter rotation: rand() must be seeded by the CALLER (no seeding here, so callers that must reproduce the
-    // result, like the RT Lab temporal gradient re-trace, can).
+    // result can).
 
     for(int sample = 0; sample < PCF_NUM_SAMPLES; sample++)
     {

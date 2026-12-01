@@ -8,7 +8,7 @@
 using namespace tido::types;
 
 // Programmed move: a constant velocity / angular speed sequence over a duration, shared by the camera and the sun panel
-// (property viewer) and the RT Lab tests.
+// (property viewer).
 //
 // A pose is a position plus yaw / pitch in degrees.
 //   Camera: CameraController position / yaw / pitch, velocity relative to the camera (x right, y up, z forward).
@@ -49,11 +49,6 @@ struct ProgrammedMove
 // Pose after one step of dt seconds from `pose`.
 auto programmed_move_integrate(ProgrammedMove const & move, ProgrammedMovePose const & pose, f32 dt) -> ProgrammedMovePose;
 
-// == Fixed step runs (reproducible, RT Lab tests): the pose of step k is a pure function of the origin, k and dt. ==
-// Steps until the move ended: ceil(duration / dt), 0 for duration <= 0.
-auto programmed_move_step_count(ProgrammedMove const & move, f32 dt) -> i32;
-// Pose of step k (step 0 = origin), steps past the end hold the end pose.
-auto programmed_move_pose_at(ProgrammedMove const & move, ProgrammedMovePose const & origin, i32 step, f32 dt) -> ProgrammedMovePose;
 // Origin of a run starting now: the start pose if set, else `current`.
 auto programmed_move_origin(ProgrammedMove const & move, ProgrammedMovePose const & current) -> ProgrammedMovePose;
 

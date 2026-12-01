@@ -250,75 +250,7 @@ DAXA_DECL_BUFFER_PTR_ALIGN(VSMSettings, 4);
 #define DEBUG_DRAW_MODE_RTGI_HASH_GRID_RADIANCE 54
 #define DEBUG_DRAW_MODE_RTGI_HASH_GRID_SAMPLE_COUNT 55
 #define DEBUG_DRAW_MODE_RTGI_HASH_GRID_RADIANCE_JITTERED 56
-// RT Lab convergence error estimate (full res, rt_lab_convergence.hlsl entry_rt_lab_convergence_analyze)
-#define DEBUG_DRAW_MODE_RT_LAB_CONVERGENCE_PROGRESSIVE 57
-#define DEBUG_DRAW_MODE_RT_LAB_CONVERGENCE_CUSTOM 58
-#define DEBUG_DRAW_MODE_RT_LAB_CONVERGENCE_DIFFERENCE 59
-#define DEBUG_DRAW_MODE_RT_LAB_CONVERGENCE_DIFFERENCE_SQUARED 60
-#define DEBUG_DRAW_MODE_RT_LAB_CONVERGENCE_RELATIVE_DIFFERENCE 61
-#define DEBUG_DRAW_MODE_RT_LAB_CONVERGENCE_PREDICTED_ERROR 62
-#define DEBUG_DRAW_MODE_RT_LAB_CONVERGENCE_PREDICTION_RATIO 63
-// RT Lab temporal history length (rt_lab_temporal.hlsl) + split (A/B) history error estimate (rt_lab_resolve.hlsl)
-#define DEBUG_DRAW_MODE_RT_LAB_SAMPLE_COUNT 64
-#define DEBUG_DRAW_MODE_RT_LAB_VARIANCE 65
-#define DEBUG_DRAW_MODE_RT_LAB_SPATIAL_SAMPLE_COUNT 66
-#define DEBUG_DRAW_MODE_RT_LAB_SPLIT_ERROR 67
-#define DEBUG_DRAW_MODE_RT_LAB_SPLIT_RELATIVE_ERROR 68
-// 82: the old temporal gradient lambda view, removed with the old gradient (2026-11-06), the number stays so the following modes keep theirs.
-#define DEBUG_DRAW_MODE_RT_LAB_TEMPORAL_GRADIENT 69
-// RT Lab coarse temporal anti-lag: history length removed + coarse temporal mean, per pixel (rt_lab_temporal.hlsl);
-// frame mean + temporal / frame relative std at cell res (rt_lab_anti_lag.hlsl, vertical blur pass)
-#define DEBUG_DRAW_MODE_RT_LAB_COARSE_ANTI_LAG 70
-#define DEBUG_DRAW_MODE_RT_LAB_COARSE_ANTI_LAG_MEAN 71
-#define DEBUG_DRAW_MODE_RT_LAB_COARSE_ANTI_LAG_FRAME_MEAN 72
-#define DEBUG_DRAW_MODE_RT_LAB_COARSE_ANTI_LAG_RELATIVE_STD 73
-#define DEBUG_DRAW_MODE_RT_LAB_COARSE_ANTI_LAG_FRAME_RELATIVE_STD 74
-// RT Lab history length cuts (rt_lab_temporal.hlsl): R = stored history length / max, G = fraction the temporal gradient
-// cut, B = fraction the coarse temporal anti-lag cut (blend only: this frame's blend)
-#define DEBUG_DRAW_MODE_RT_LAB_HISTORY_CUTS 75
-#define DEBUG_DRAW_MODE_RT_LAB_SH_DIRECTION 76
-#define DEBUG_DRAW_MODE_RT_LAB_SH_DIRECTION_SCALED 77
-#define DEBUG_DRAW_MODE_RT_LAB_SH_CONCENTRATION 78
-#define DEBUG_DRAW_MODE_RT_LAB_SH_VARIANCE 79
-// Body + bright tail distribution guide state per pixel (rt_lab_temporal.hlsl)
-#define DEBUG_DRAW_MODE_RT_LAB_DIST_BODY_MEAN 80
-#define DEBUG_DRAW_MODE_RT_LAB_DIST_BODY_STD 81
-#define DEBUG_DRAW_MODE_RT_LAB_DIST_TAIL_FRACTION 82
-#define DEBUG_DRAW_MODE_RT_LAB_DIST_TAIL_HEIGHT 83
-#define DEBUG_DRAW_MODE_RT_LAB_DIST_BODY_COUNT 84
-#define DEBUG_DRAW_MODE_RT_LAB_DIST_TAIL_COUNT 85
-#define DEBUG_DRAW_MODE_RT_LAB_DIST_TAIL_ENERGY_SHARE 86
-#define DEBUG_DRAW_MODE_RT_LAB_DIST_MODEL_ERROR 87
-// RT Lab 2 (rt_lab2.hlsl)
-#define DEBUG_DRAW_MODE_RT_LAB2_CELLS 88
-#define DEBUG_DRAW_MODE_RT_LAB2_CELL_SAMPLES 89
-#define DEBUG_DRAW_MODE_RT_LAB2_CELL_EXPOSURE 90
-#define DEBUG_DRAW_MODE_RT_LAB2_LOOKUP 91
-#define DEBUG_DRAW_MODE_RT_LAB2_VARIANCE 92
-#define DEBUG_DRAW_MODE_RT_LAB2_HISTORY 93
-#define DEBUG_DRAW_MODE_RT_LAB2_TEMPORAL_GRADIENT 94
-#define DEBUG_DRAW_MODE_RT_LAB2_TEMPORAL_GRADIENT_LOSS 95
-// RT Lab 3 (rt_lab3.hlsl)
-#define DEBUG_DRAW_MODE_RT_LAB3_SAMPLE_COUNT 96
-// RT Lab temporal gradient 2 (rt_lab_gradient_oct.hlsl): the re-trace samples as a pyramid of octahedral maps, drawn as little balls
-// (a half sphere facing the camera per area, grey unchanged / red brighter / blue darker): MAP = the convolved maps of level 0 / 1 / 2
-// (areas of 16 / 64 / 256 lab pixels), RAW_BEFORE = the unconvolved mean old radiance, RAW_DIFFERENCE = the unconvolved ratio new / old.
-// The views are contiguous (MAP0 .. RAW_DIFFERENCE2), RAW index = kind * 3 + level.
-#define DEBUG_DRAW_MODE_RT_LAB_GRADIENT_OCT_MAP0 97
-#define DEBUG_DRAW_MODE_RT_LAB_GRADIENT_OCT_MAP1 98
-#define DEBUG_DRAW_MODE_RT_LAB_GRADIENT_OCT_MAP2 99
-#define DEBUG_DRAW_MODE_RT_LAB_GRADIENT_OCT_RAW_BEFORE0 100
-#define DEBUG_DRAW_MODE_RT_LAB_GRADIENT_OCT_RAW_BEFORE1 101
-#define DEBUG_DRAW_MODE_RT_LAB_GRADIENT_OCT_RAW_BEFORE2 102
-#define DEBUG_DRAW_MODE_RT_LAB_GRADIENT_OCT_RAW_DIFFERENCE0 103
-#define DEBUG_DRAW_MODE_RT_LAB_GRADIENT_OCT_RAW_DIFFERENCE1 104
-#define DEBUG_DRAW_MODE_RT_LAB_GRADIENT_OCT_RAW_DIFFERENCE2 105
-// The per pixel result of the oct pyramid (the shrunk log change at the pixel's normal): the change (grey unchanged / red brighter / blue darker),
-// the level that won (red 16 px, green 64 px, blue 256 px areas), the remaining bias (std heatmap).
-#define DEBUG_DRAW_MODE_RT_LAB_GRADIENT2_CHANGE 106
-#define DEBUG_DRAW_MODE_RT_LAB_GRADIENT2_LEVEL 107
-#define DEBUG_DRAW_MODE_RT_LAB_GRADIENT2_BIAS 108
-#define DEBUG_DRAW_MODE_COUNT 109
+#define DEBUG_DRAW_MODE_COUNT 57
 
 // Global illumination per signal, derived from the graphics quality (graphics_quality_apply).
 #define GI_DIFFUSE_FLAT 0       // sky ambient

@@ -32,28 +32,6 @@ auto programmed_move_integrate(ProgrammedMove const & move, ProgrammedMovePose c
     return next;
 }
 
-auto programmed_move_step_count(ProgrammedMove const & move, f32 dt) -> i32
-{
-    if (!(move.duration > 0.0f) || !(dt > 0.0f))
-    {
-        return 0;
-    }
-    // The epsilon keeps durations that are whole multiples of dt from gaining a step through rounding.
-    return static_cast<i32>(std::ceil(move.duration / dt - 1e-4f));
-}
-
-auto programmed_move_pose_at(ProgrammedMove const & move, ProgrammedMovePose const & origin, i32 step, f32 dt) -> ProgrammedMovePose
-{
-    // Integrated step by step from the origin (same arithmetic every run -> bit identical poses).
-    i32 const steps = std::min(std::max(step, 0), programmed_move_step_count(move, dt));
-    ProgrammedMovePose pose = origin;
-    for (i32 i = 0; i < steps; ++i)
-    {
-        pose = programmed_move_integrate(move, pose, dt);
-    }
-    return pose;
-}
-
 auto programmed_move_origin(ProgrammedMove const & move, ProgrammedMovePose const & current) -> ProgrammedMovePose
 {
     ProgrammedMovePose origin = move.use_start_pose ? move.start : current;

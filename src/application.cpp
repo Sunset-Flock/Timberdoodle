@@ -1,6 +1,5 @@
 #include "application.hpp"
 #include "json_handler.hpp"
-#include "rendering/rtgi/rt_lab/rt_lab.hpp"
 #include <fmt/core.h>
 #include <fmt/format.h>
 #include <nlohmann/json.hpp>
@@ -461,29 +460,6 @@ void Application::set_upward_gloss(f32 gloss)
     _renderer->render_context->render_data.rtgi_settings.specular_upward_gloss = gloss;
 }
 
-void Application::set_rt_lab_coarse_anti_lag(i32 enabled)
-{
-    _renderer->render_context->rt_lab.presets[RT_LAB_PRESET_CUSTOM].coarse_anti_lag_enabled = enabled;
-}
-
-void Application::set_rt_lab_gradient(i32 enabled)
-{
-    _renderer->render_context->rt_lab.presets[RT_LAB_PRESET_CUSTOM].temporal_gradient_enabled = enabled;
-}
-
-void Application::set_rt_lab(bool half_res, bool progressive, bool no_spatial, bool atrous)
-{
-    auto & lab = _renderer->render_context->rt_lab;
-    _renderer->render_context->render_data.rt_lab_settings.enabled = 1;
-    lab.active_preset = progressive ? RT_LAB_PRESET_PROGRESSIVE : RT_LAB_PRESET_CUSTOM;
-    lab.presets[RT_LAB_PRESET_CUSTOM].half_res = half_res ? 1 : 0;
-    lab.presets[RT_LAB_PRESET_CUSTOM].spatial_enabled = no_spatial ? 0 : 1;
-    if (atrous)
-    {
-        lab.presets[RT_LAB_PRESET_CUSTOM].spatial_mode = 1; // a-trous is also the default, this only matters if the default changes
-    }
-}
-
 void Application::set_flashlight_enabled(bool enabled)
 {
     _renderer->render_context->flashlight.enabled = enabled;
@@ -527,7 +503,6 @@ void Application::update_perf_test()
                 fmt::print("[PerfTest] Scene loaded (frame {}), rendering {} frames\n", app_state.frame_index, _perf_test.wait_frames);
                 _perf_test_phase = PerfTestPhase::WARMUP;
                 _perf_test_frame_counter = 0;
-                start_perf_test_rt_lab_test();
             }
             break;
         }
@@ -541,12 +516,6 @@ void Application::update_perf_test()
                     : _perf_test.name;
                 std::filesystem::create_directories(_perf_test.output_dir);
                 write_perf_test_timings(_perf_test.output_dir / (prefix + "_timings.json"));
-                // An RT Lab test of this view: also save it as an RT Lab result (viewer / comparisons).
-                auto & lab = _renderer->render_context->rt_lab;
-                if (_perf_test.rt_lab_test && !lab.results.empty() && lab.results.back().path.empty())
-                {
-                    rt_lab_result_save(lab, static_cast<i32>(lab.results.size()) - 1, prefix);
-                }
                 app_state.screenshot_path_override = _perf_test.output_dir / (prefix + "_screenshot.png");
                 app_state.request_screenshot = true;
                 _perf_test_phase = PerfTestPhase::WRITING_SCREENSHOT;
@@ -566,7 +535,6 @@ void Application::update_perf_test()
                     fmt::print("[PerfTest] View {}: rendering {} frames\n", _perf_test_view_index, _perf_test.wait_frames);
                     _perf_test_phase = PerfTestPhase::WARMUP;
                     _perf_test_frame_counter = 0;
-                    start_perf_test_rt_lab_test();
                 }
                 else
                 {
@@ -576,16 +544,6 @@ void Application::update_perf_test()
             }
             break;
         }
-    }
-}
-
-void Application::start_perf_test_rt_lab_test()
-{
-    if (_perf_test.rt_lab_test)
-    {
-        auto & lab = _renderer->render_context->rt_lab;
-        lab.test = _perf_test.rt_lab_test_setup;
-        lab.test_start_requested = true;
     }
 }
 
@@ -617,83 +575,6 @@ auto Application::perf_test_result_json() -> nlohmann::json
     // Last frame's shader debug tape value (globals.readback.debug_value), e.g. a debug-draw probe.
     auto const debug_value = _renderer->render_context->general_readback.debug_value;
     json["debug_value"] = {debug_value.x, debug_value.y, debug_value.z, debug_value.w};
-    // RT Lab test: reference comparison (the last step with a move, every step in move_steps).
-    auto const & measurement = _renderer->render_context->rt_lab.measurement;
-    if ((measurement.metrics & RT_LAB_TEST_METRIC_REFERENCE) != 0 && measurement.reference.pixels > 0)
-    {
-        nlohmann::json convergence = rt_lab_convergence_result_to_json(measurement.reference);
-        convergence["reference_frames"] = measurement.reference_frames;
-        if (measurement.move.enabled)
-        {
-            convergence["move_warmup_frames"] = measurement.reference_warmup_frames;
-            convergence["move_time_per_step"] = measurement.move.fixed_dt;
-            convergence["move_steps"] = rt_lab_convergence_steps_to_json(measurement.reference_steps);
-        }
-        json["rt_lab_convergence"] = convergence;
-    }
-    // RT Lab test per frame metrics: per histogram metric, per threshold of a fixed ladder the % of tiles below it every
-    // frame + frames until 90 % stay below, and the p50 / p90 percentiles every frame (metric values in %), + the lag.
-    if (measurement.frames > 0 && !measurement.cumulative[0].empty() && (measurement.metrics & RT_LAB_TEST_METRIC_PER_FRAME) != 0)
-    {
-        nlohmann::json measure = {};
-        measure["frames"] = measurement.frames;
-        measure["window"] = measurement.window;
-        char const * const metric_names[RT_LAB_MEASURE_METRICS] = {"convergence_error", "temporal_instability", "temporal_jitter"};
-        u32 const metric_flags[RT_LAB_MEASURE_METRICS] = {RT_LAB_TEST_METRIC_CONVERGENCE, RT_LAB_TEST_METRIC_INSTABILITY, RT_LAB_TEST_METRIC_JITTER};
-        for (i32 metric = 0; metric < RT_LAB_MEASURE_METRICS; ++metric)
-        {
-            if ((measurement.metrics & metric_flags[metric]) == 0)
-            {
-                continue;
-            }
-            nlohmann::json m = {};
-            m["tiles"] = measurement.denominator[metric];
-            m["thresholds"] = nlohmann::json::array();
-            for (f64 const threshold : {16.0, 8.0, 4.0, 2.0, 1.0, 0.5, 0.25})
-            {
-                std::vector<f64> below(static_cast<size_t>(measurement.frames));
-                for (i32 f = 0; f < measurement.frames; ++f)
-                {
-                    below[f] = 100.0 * rt_lab_measure_fraction_below(measurement, metric, f, threshold * 0.01);
-                }
-                m["thresholds"].push_back({
-                    {"threshold_percent", threshold},
-                    {"frames_to_90_percent", rt_lab_measure_frames_to_reach(measurement, metric, threshold * 0.01, 0.9)},
-                    {"percent_below", below},
-                });
-            }
-            for (auto const & [name, fraction] : {std::pair{"p50_percent", 0.5}, std::pair{"p90_percent", 0.9}})
-            {
-                std::vector<f64> values(static_cast<size_t>(measurement.frames));
-                for (i32 f = 0; f < measurement.frames; ++f)
-                {
-                    f64 const v = rt_lab_measure_percentile(measurement, metric, f, fraction);
-                    values[f] = std::isfinite(v) ? 100.0 * v : -1.0; // -1: above the histogram range
-                }
-                m[name] = values;
-            }
-            measure[metric_names[metric]] = m;
-        }
-        // Temporal lag (step response after the programmed move's end, or convergence from reset in static runs).
-        RtLabLagSummary const & lag = measurement.lag;
-        if ((measurement.metrics & RT_LAB_TEST_METRIC_LAG) != 0)
-        {
-            measure["lag"] = {
-                {"valid", lag.valid},
-                {"tolerance", lag.tolerance},
-                {"start_frame", lag.start_frame},
-                {"tiles", lag.tiles},
-                {"changed_tiles", lag.changed_tiles},
-                {"settle_p50", lag.settle_p50},
-                {"settle_p90", lag.settle_p90},
-                {"settle_max", lag.settle_max},
-                {"never_settled", lag.never_settled},
-                {"settled_curve", lag.settled_curve},
-                {"mean_curve", lag.mean_curve},
-            };
-        }
-        json["rt_lab_measure"] = measure;
-    }
     json["groups"] = nlohmann::json::array();
     for (u32 group_i = 0; group_i < RenderTimes::GROUP_COUNT; ++group_i)
     {
@@ -838,7 +719,6 @@ auto Application::run() -> i32
 void Application::update_programmed_moves()
 {
     auto & render_context = *_renderer->render_context;
-    auto & lab = render_context.rt_lab;
     auto & camera = app_state.camera_controller;
     auto & sky = render_context.render_data.sky_settings;
     auto const camera_pose = [&]() -> ProgrammedMovePose
@@ -850,7 +730,6 @@ void Application::update_programmed_moves()
         camera.position = pose.position;
         camera.yaw = pose.yaw;
         camera.pitch = std::clamp(pose.pitch, -85.0f, 85.0f);
-        // process_input (which rebuilds forward) is skipped while a test locks the camera.
         camera.forward = programmed_move_camera_forward(camera.yaw, camera.pitch);
     };
     auto const sun_pose = [&]() -> ProgrammedMovePose
@@ -861,35 +740,6 @@ void Application::update_programmed_moves()
     {
         sky.sun_direction = std::bit_cast<daxa_f32vec3>(programmed_move_sun_direction(pose));
     };
-
-    // RT Lab test move: pose of the test's current step, fixed delta time.
-    if (lab.test_move != nullptr)
-    {
-        RtLabTestMove const & move = *lab.test_move;
-        if (lab.test_move_begin)
-        {
-            programmed_move_cancel(app_state.camera_move);
-            programmed_move_cancel(app_state.sun_move);
-            // A test started during a move preview restores the poses from before the preview.
-            if (!_test_move_restore_pending)
-            {
-                _test_move_restore_pending = true;
-                _test_move_restore_camera = camera_pose();
-                _test_move_restore_sun = sun_pose();
-            }
-            rt_lab_set_test_move_origins(lab, programmed_move_origin(move.camera, _test_move_restore_camera), programmed_move_origin(move.sun, _test_move_restore_sun));
-        }
-        set_camera_pose(programmed_move_pose_at(move.camera, lab.test_camera_origin, lab.test_move_step, move.fixed_dt));
-        set_sun_pose(programmed_move_pose_at(move.sun, lab.test_sun_origin, lab.test_move_step, move.fixed_dt));
-        app_state.delta_time = move.fixed_dt;
-        return;
-    }
-    if (_test_move_restore_pending)
-    {
-        set_camera_pose(_test_move_restore_camera);
-        set_sun_pose(_test_move_restore_sun);
-        _test_move_restore_pending = false;
-    }
 
     // Free runs (property viewer buttons), real frame time.
     if (app_state.camera_move.active || app_state.camera_move.return_pending)
@@ -1055,19 +905,15 @@ void Application::update()
     {
         _ui_engine->tg_debug_ui = _ui_engine->main_task_graph_debug_ui.update(_renderer->main_task_graph);
     }
-    // RT Lab tests (state machines + this frame's programmed move pose), then the programmed moves.
-    rt_lab_tests_begin_frame(*_renderer->render_context);
     update_programmed_moves();
-    // The RT Lab tests drive the camera for their whole run (static, or their programmed move).
-    bool const camera_locked = _renderer->render_context->rt_lab.camera_locked;
-    if (app_state.use_preset_camera && !camera_locked)
+    if (app_state.use_preset_camera)
     {
         app_state.cinematic_camera.process_input(*_window, app_state.delta_time);
     }
     if (app_state.control_observer) {
         app_state.observer_camera_controller.process_input(*_window, app_state.delta_time);
     }
-    else if (!camera_locked)
+    else
     {
         app_state.camera_controller.process_input(*_window, app_state.delta_time);
     }

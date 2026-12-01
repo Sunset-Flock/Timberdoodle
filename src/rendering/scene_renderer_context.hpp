@@ -12,7 +12,6 @@
 #include "../shader_shared/readback.inl"
 
 #include "../gpu_context.hpp"
-#include "rtgi/rt_lab/rt_lab_state.hpp"
 #include "pgi/pgi_inspect.hpp"
 #include "graphics_quality.hpp"
 
@@ -118,47 +117,6 @@ namespace RenderTimes
                 "TEMPORAL_ACCUMULATION",
                 "POST_BLUR_ATROUS",
                 "UPSCALE",
-            },
-        },
-        GroupNames{
-            "RT_LAB",
-            {
-                "GRADIENT_TRACE",
-                "RAY_DEMAND",
-                "RAY_DISTRIBUTE",
-                "TRACE",
-                "RAY_GATHER",
-                "TEMPORAL",
-                "BLUR_HORIZONTAL",
-                "BLUR_VERTICAL",
-                "ATROUS",
-                "RESOLVE",
-                "CONVERGENCE_CAPTURE",
-                "CONVERGENCE_ANALYZE",
-                "MEASURE",
-                "ANTI_LAG_DOWNSAMPLE",
-                "ANTI_LAG_BLUR_H",
-                "ANTI_LAG_BLUR_V",
-                "RAY_FILTER",
-                "LAB2_RESET",
-                "LAB2_QUERY",
-                "LAB2_CELL_PREPARE",
-                "LAB2_ACCUMULATE",
-                "LAB2_CELL_INTEGRATE",
-                "LAB2_LOOKUP",
-                "LAB2_INTEGRATOR",
-                "LAB2_DEMAND",
-                "LAB2_STATS",
-                "LAB2_RAYS_DEBUG",
-                "LAB2_GRADIENT_TRACE",
-                "LAB2_GRADIENT_SPATIAL",
-                "LAB2_GRADIENT_RECORD",
-                "LAB3_TEMPORAL",
-                "LAB3_SPATIAL",
-                "LAB3_SHADE",
-                "LAB3_FILTER",
-                "INTEGRATOR",
-                "GRADIENT_OCT",
             },
         },
         GroupNames{
@@ -774,8 +732,6 @@ struct RenderContext
     // Data
     ReadbackValues general_readback;
 
-    // RT Lab presets + convergence error estimate (rt_lab_state.hpp).
-    RtLabState rt_lab = {};
     PGIInspectState pgi_inspect = {};
     GraphicsQuality graphics_quality = {};
 
@@ -800,7 +756,6 @@ struct RenderContext
     PGISettings prev_pgi_settings = {};
     LightSettings prev_light_settings = {};
     RtgiSettings prev_rtgi_settings = {};
-    RtLabSettings prev_rt_lab_settings = {};
     VolumetricSettings prev_volumetric_settings = {};
 
     // Settings
