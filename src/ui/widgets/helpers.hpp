@@ -1,7 +1,13 @@
 #pragma once
 
+#include <algorithm>
+#include <array>
+#include <cctype>
 #include <cstring>
 #include <functional>
+#include <span>
+#include <string_view>
+#include <unordered_map>
 #include <imgui.h>
 #include <imgui_internal.h>
 #include "../ui_shared.hpp"
@@ -99,6 +105,68 @@ namespace tido
             // Rewrite the old index buffer with the new reordered index buffer
             draw_list->IdxBuffer = new_indices;
             draw_list->_IdxWritePtr = draw_list->IdxBuffer.end();
+        }
+
+        // Drop-in replacement for ImGui::Combo(label, current_item, items, items_count): a normal
+        // combo box (closed button showing the current selection) whose popup has an extra first
+        // row — a text filter. Typing there hides every item whose name doesn't contain the typed
+        // substring (case-insensitive). The filter text is kept in internal per-widget storage
+        // keyed off `label`, so callers don't need to own a buffer. Returns true when the
+        // selection changed.
+        inline bool filter_combo(char const * label, i32 * current_item, char const * const * items, i32 items_count)
+        {
+            bool changed = false;
+            ImGuiID const id = ImGui::GetID(label);
+            static std::unordered_map<ImGuiID, std::array<char, 128>> s_filter_bufs;
+            std::array<char, 128> & filter_buf = s_filter_bufs[id];
+
+            char const * preview = (*current_item >= 0 && *current_item < items_count)
+                ? items[s_cast<usize>(*current_item)]
+                : "";
+            if (ImGui::BeginCombo(label, preview))
+            {
+                if (ImGui::IsWindowAppearing())
+                {
+                    ImGui::SetKeyboardFocusHere();
+                }
+                ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
+                ImGui::InputTextWithHint("##filter", "filter...", filter_buf.data(), filter_buf.size());
+                ImGui::Separator();
+
+                std::string_view const filter{filter_buf.data()};
+                bool any = false;
+                for (i32 i = 0; i < items_count; ++i)
+                {
+                    std::string_view const name = items[s_cast<usize>(i)];
+                    bool match = filter.empty();
+                    if (!match)
+                    {
+                        auto it = std::search(name.begin(), name.end(), filter.begin(), filter.end(),
+                            [](char a, char b) { return std::tolower(s_cast<unsigned char>(a)) == std::tolower(s_cast<unsigned char>(b)); });
+                        match = it != name.end();
+                    }
+                    if (!match) continue;
+                    any = true;
+                    bool const selected = (i == *current_item);
+                    if (ImGui::Selectable(items[s_cast<usize>(i)], selected))
+                    {
+                        if (*current_item != i) changed = true;
+                        *current_item = i;
+                    }
+                    if (selected) ImGui::SetItemDefaultFocus();
+                }
+                if (!any)
+                {
+                    ImGui::TextDisabled("(no match)");
+                }
+                ImGui::EndCombo();
+            }
+            else
+            {
+                // Start with a clean filter next time the popup opens.
+                filter_buf[0] = '\0';
+            }
+            return changed;
         }
 
         static constexpr inline auto icon_to_color(ICONS icon) -> ImVec4

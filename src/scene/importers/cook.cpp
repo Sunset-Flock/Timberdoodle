@@ -22,7 +22,7 @@ static constexpr u32 IMAGE_COOK_VERSION = 1;
 
 // Bumped whenever the mesh cook's output or .tido_bin layout changes; folded into the artifact key, so a bump
 // makes every mesh artifact cooked by an earlier version unreachable instead of silently stale.
-static constexpr u32 MESH_COOK_VERSION = 1;
+static constexpr u32 MESH_COOK_VERSION = 2;
 
 // Bumped whenever the VDB cook's output or .tido_bin layout changes; folded into the artifact key, so a bump
 // makes every VDB artifact cooked by an earlier version unreachable instead of silently stale.

@@ -177,6 +177,9 @@ struct Importer
     auto import_stage(u32 source_index) const -> ImportStage;
     // The image manifest entries this source created. Only populated from PUBLISHED onwards.
     auto source_images(u32 source_index) const -> ManifestRange;
+    // Failed parses count as idle, so pair it with any_parse_failed to tell a loaded scene from a missing one.
+    auto is_idle() const -> bool;
+    auto any_parse_failed() const -> bool;
 
     ThreadPool * thread_pool = {};
 

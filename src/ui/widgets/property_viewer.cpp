@@ -2,6 +2,7 @@
 
 #include "helpers.hpp"
 #include "sky_settings_panel.hpp"
+#include "../../scene/mesh_lod.hpp"
 
 namespace tido
 {
@@ -14,7 +15,7 @@ namespace tido
         {
         }
 
-        void PropertyViewer::render(SceneInterfaceState & scene_interface, Scene const & scene, RenderContext & render_context)
+        void PropertyViewer::render(SceneInterfaceState & scene_interface, Scene const & scene, RenderContext & render_context, ApplicationState & app_state)
         {
             ImGui::PushStyleVar(ImGuiStyleVar_WindowTitleAlign, {0.5f, 0.5f});
             ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
@@ -70,7 +71,7 @@ namespace tido
             {
                 ImGui::BeginChild("Sun settings", {0, 0}, false, ImGuiWindowFlags_NoScrollbar);
                 {
-                    draw_sky_settings_panel(render_context);
+                    draw_sky_settings_panel(render_context, app_state);
                 }
                 ImGui::EndChild();
             }
@@ -78,18 +79,118 @@ namespace tido
             {
                 ImGui::BeginChild("Sun settings", {0, 0}, false, ImGuiWindowFlags_NoScrollbar);
                 {
-                    auto camera_settings = [&render_context]()
+                    auto camera_settings = [&render_context, &app_state, this]()
                     {
                         if (ImGui::CollapsingHeader("Camera"))
                         {
                             ImGui::Indent(12);
                             auto const horizontal_max_width = ImGui::GetContentRegionAvail().x / 2.5f;
                             auto & post = render_context.render_data.postprocess_settings;
+                            auto & camera = app_state.camera_controller;
+                            auto & cinematic_camera = app_state.cinematic_camera;
                             ImGui::PushStyleColor(ImGuiCol_ChildBg, bg_3);
+
+                            ImGui::SeparatorText("Exposure");
                             better_drag_float({"exposure bias", &post.exposure_bias, 0.1f, 0.01f, 10.0f, "%.1f", horizontal_max_width, -20});
                             better_drag_float({"sensor sensitivity", &post.sensor_sensitivity, 100.0f, 100.0f, 7000.0f, "%.0f", horizontal_max_width, -20});
                             better_drag_float({"calibration", &post.calibration, 0.1f, 1.0f, 30.0f, "%.1f", horizontal_max_width, -20});
                             better_drag_float({"adaption speed", &post.luminance_adaption_tau, 0.05f, 0.1f, 10.0f, "%.2f", horizontal_max_width, -20});
+                            better_drag_float({"dark limit ev", &post.auto_exposure_dark_limit_ev, 0.1f, 2.0f, 16.0f, "%.1f", horizontal_max_width, -20});
+
+                            ImGui::SeparatorText("View Camera");
+                            ImGui::InputFloat3("position", &camera.position.x);
+                            if (ImGui::InputFloat3("forward", &camera.forward.x, "%.4f", ImGuiInputTextFlags_EnterReturnsTrue))
+                            {
+                                auto const fwd = glm::normalize(camera.forward);
+                                camera.pitch   = glm::degrees(-std::asin(glm::clamp(fwd.z, -1.0f, 1.0f)));
+                                camera.yaw     = glm::degrees(std::atan2(fwd.y, -fwd.x)) + 90.0f;
+                                camera.forward = fwd;
+                            }
+                            if (ImGui::Button("Copy to clipboard"))
+                            {
+                                auto const str = fmt::format("{} {} {} {} {} {}",
+                                    camera.position.x, camera.position.y, camera.position.z,
+                                    camera.forward.x,  camera.forward.y,  camera.forward.z);
+                                ImGui::SetClipboardText(str.c_str());
+                            }
+                            ImGui::SameLine();
+                            static std::array<char, 256> paste_buf = {};
+                            f32 const apply_w = ImGui::CalcTextSize("Apply").x + ImGui::GetStyle().FramePadding.x * 2.0f;
+                            ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - apply_w - ImGui::GetStyle().ItemSpacing.x);
+                            ImGui::InputText("##cam_paste", paste_buf.data(), paste_buf.size());
+                            ImGui::SameLine();
+                            if (ImGui::Button("Apply"))
+                            {
+                                f32 px, py, pz, fx, fy, fz;
+                                if (std::sscanf(paste_buf.data(), "%f %f %f %f %f %f", &px, &py, &pz, &fx, &fy, &fz) == 6)
+                                {
+                                    camera.position = {px, py, pz};
+                                    auto const fwd = glm::normalize(f32vec3{fx, fy, fz});
+                                    camera.pitch   = glm::degrees(-std::asin(glm::clamp(fwd.z, -1.0f, 1.0f)));
+                                    camera.yaw     = glm::degrees(std::atan2(fwd.y, -fwd.x)) + 90.0f;
+                                    camera.forward = fwd;
+                                }
+                            }
+
+                            // Programmed move (stepped by Application::update; collapsing this header does not stop it).
+                            ImGui::SeparatorText("Programmed Move");
+                            auto & camera_move = app_state.camera_move;
+                            ProgrammedMovePose const camera_pose = {.position = camera.position, .yaw = camera.yaw, .pitch = camera.pitch};
+                            programmed_move_ui("camera_move", camera_move, camera_pose, true);
+                            ImGui::Checkbox("screenshot at end of move", &app_state.camera_move_screenshot);
+                            if (!camera_move.active && !camera_move.return_pending)
+                            {
+                                if (ImGui::Button("Programmed Move Once"))
+                                {
+                                    programmed_move_begin(camera_move, camera_pose);
+                                }
+                            }
+                            else
+                            {
+                                if (ImGui::Button("Stop##camera_move"))
+                                {
+                                    programmed_move_cancel(camera_move);
+                                }
+                                ImGui::SameLine();
+                                ImGui::Text("moving... %.2fs left", camera_move.time_remaining);
+                            }
+
+                            ImGui::SeparatorText("Observer Camera");
+                            {
+                                bool draw_from_observer = render_context.render_data.settings.draw_from_observer != 0;
+                                if (ImGui::Checkbox("draw from observer (H)", &draw_from_observer))
+                                {
+                                    render_context.render_data.settings.draw_from_observer = draw_from_observer ? 1 : 0;
+                                }
+                            }
+                            ImGui::Checkbox("control observer   (J)", &app_state.control_observer);
+                            app_state.reset_observer = app_state.reset_observer || (ImGui::Button("snap observer to main camera (K)"));
+                            ImGui::Checkbox("observer draw first pass", reinterpret_cast<bool *>(&render_context.render_data.settings.observer_draw_first_pass));
+                            ImGui::Checkbox("observer draw second pass", reinterpret_cast<bool *>(&render_context.render_data.settings.observer_draw_second_pass));
+
+                            ImGui::SeparatorText("Cinematic Camera");
+                            if (cinematic_camera.path_keyframes.size() > 0)
+                            {
+                                ImGui::BeginDisabled(!app_state.use_preset_camera);
+                                ImGui::Checkbox("Override keyframe (I)", &cinematic_camera.override_keyframe);
+                                ImGui::EndDisabled();
+                                cinematic_camera.override_keyframe &= app_state.use_preset_camera;
+                                ImGui::BeginDisabled(!cinematic_camera.override_keyframe);
+                                i32 current_keyframe = cinematic_camera.current_keyframe_index;
+                                f32 keyframe_progress = cinematic_camera.current_keyframe_time / cinematic_camera.path_keyframes.at(current_keyframe).transition_time;
+                                ImGui::SliderInt("keyframe", &current_keyframe, 0, s_cast<i32>(cinematic_camera.path_keyframes.size()) - 1);
+                                ImGui::SliderFloat("keyframe progress", &keyframe_progress, 0.0f, 1.0f);
+                                if (cinematic_camera.override_keyframe) { cinematic_camera.set_keyframe(current_keyframe, keyframe_progress); }
+                                ImGui::EndDisabled();
+                                ImGui::Checkbox("use preset camera", &app_state.use_preset_camera);
+                                if (ImGui::Button("snap observer to cinematic"))
+                                {
+                                    app_state.observer_camera_controller.position = cinematic_camera.position;
+                                }
+                                ImGui::InputFloat("Fixed X Camera Rotation speed", &fixed_camera_x_rotation_speed);
+                                app_state.camera_controller.yaw += fixed_camera_x_rotation_speed * app_state.delta_time;
+                            }
+
                             ImGui::PopStyleColor();
                             ImGui::Unindent(12);
                         }
@@ -102,17 +203,21 @@ namespace tido
                             auto const horizontal_max_width = ImGui::GetContentRegionAvail().x / 2.5f;
                             auto & post = render_context.render_data.postprocess_settings;
                             ImGui::PushStyleColor(ImGuiCol_ChildBg, bg_3);
-                            better_drag_float({"min lum log2", &post.min_luminance_log2, 0.1f, -12.0f, 12.0f, "%.1f", horizontal_max_width, -20});
-                            better_drag_float({"max lum log2", &post.max_luminance_log2, 0.1f, -12.0f, 12.0f, "%.1f", horizontal_max_width, -20});
+                            better_drag_float({"min lum log2", &post.min_luminance_log2, 0.1f, -20.0f, 12.0f, "%.1f", horizontal_max_width, -20});
+                            better_drag_float({"max lum log2", &post.max_luminance_log2, 0.1f, -12.0f, 20.0f, "%.1f", horizontal_max_width, -20});
                             better_drag_float({"clip low", &post.auto_exposure_histogram_clip_lo, 0.1f, 0.0f, 1.0f, "%.2f", horizontal_max_width, -20});
                             better_drag_float({"clip high", &post.auto_exposure_histogram_clip_hi, 0.1f, 0.0f, 1.0f, "%.2f", horizontal_max_width, -20});
                             post.auto_exposure_histogram_clip_lo = glm::min(post.auto_exposure_histogram_clip_lo, post.auto_exposure_histogram_clip_hi);
                             post.auto_exposure_histogram_clip_hi = glm::max(post.auto_exposure_histogram_clip_lo, post.auto_exposure_histogram_clip_hi);
                             post.max_luminance_log2 = glm::max(post.max_luminance_log2, post.min_luminance_log2 + 0.1f);
+                            // The shader bins with the derived range: recompute it, else min / max edits did nothing.
+                            post.luminance_log2_range = post.max_luminance_log2 - post.min_luminance_log2;
+                            post.inv_luminance_log2_range = 1.0f / post.luminance_log2_range;
                             ImGui::PopStyleColor();
                             ImGui::Unindent(12);
                         }
                     };
+
                     ImGui::PushStyleColor(ImGuiCol_HeaderHovered, {0.0, 0.0, 0.0, 0.0});
                     ImGui::PushStyleColor(ImGuiCol_HeaderActive, {0.0, 0.0, 0.0, 0.0});
                     ImGui::PushStyleColor(ImGuiCol_Header, {0.0, 0.0, 0.0, 0.0});
@@ -125,6 +230,7 @@ namespace tido
                     ImGui::Dummy({2, 0});
                     ImGui::SameLine();
                     draw_with_bg_rect(histogram_settings, 8, bg_3);
+
                     ImGui::PopStyleColor(3);
                 }
                 ImGui::EndChild();
@@ -190,6 +296,101 @@ namespace tido
                                 {
                                     ImGui::Text(fmt::format("  * albedo                   {}", cloud->albedo).c_str());
                                     ImGui::Text(fmt::format("  * density_scale            {}", cloud->density_scale).c_str());
+                                }
+
+                                ImGui::SeparatorText("Mesh Lods");
+                                if (!mesh_lod_group_manifest.runtime_data.has_value())
+                                {
+                                    ImGui::TextDisabled("Mesh not loaded yet.");
+                                }
+                                else
+                                {
+                                    auto const & runtime_data = mesh_lod_group_manifest.runtime_data.value();
+                                    RenderGlobalData const & render_data = render_context.render_data;
+                                    f32 const aabb_pixel_size = estimate_lod_aabb_pixel_size(render_data, mesh_lod_group_manifest, &entity);
+                                    f32 const acceptable_error = lod_acceptable_pixel_error(render_data);
+                                    u32 const selected_lod = select_lod(render_data, mesh_lod_group_manifest, mesh_lod_group_manifest_index, &entity) % MAX_MESHES_PER_LOD_GROUP;
+
+                                    static bool draw_picked_mesh_aabb = true;
+                                    ImGui::Checkbox("Draw mesh aabb", &draw_picked_mesh_aabb);
+                                    if (draw_picked_mesh_aabb)
+                                    {
+                                        // Lod0 aabb (the one lod selection measures), transformed as an oriented box.
+                                        AABB const & aabb = runtime_data.lods[0].aabb;
+                                        static constexpr std::array corner_signs = {
+                                            glm::vec2(-1, 1), glm::vec2(-1, -1), glm::vec2(1, -1), glm::vec2(1, 1)};
+                                        ShaderDebugBoxDraw box_draw = {};
+                                        box_draw.coord_space = DEBUG_SHADER_DRAW_COORD_SPACE_WORLDSPACE;
+                                        box_draw.color = {1.0f, 0.6f, 0.15f};
+                                        for (u32 i = 0; i < 8; ++i)
+                                        {
+                                            glm::vec3 const sign = glm::vec3(corner_signs[i % 4], i < 4 ? -1.0f : 1.0f);
+                                            glm::vec3 const local = std::bit_cast<glm::vec3>(aabb.center) + 0.5f * sign * std::bit_cast<glm::vec3>(aabb.size);
+                                            glm::vec3 const world = entity.combined_transform * glm::vec4(local, 1.0f);
+                                            box_draw.vertices[i] = {world.x, world.y, world.z};
+                                        }
+                                        render_context.gpu_context->shader_debug_context.box_draws.draw(box_draw);
+                                    }
+
+                                    ImGui::Text("Lod count:             %u / %u", runtime_data.lod_count, MAX_MESHES_PER_LOD_GROUP);
+                                    ImGui::Text("Selected lod:          %u", selected_lod);
+                                    ImGui::Text("Est. aabb pixel size:  %.1f px", aabb_pixel_size);
+                                    ImGui::Text("Acceptable px error:   %.3f px (%.3f x 2^%.2f bias)", acceptable_error, render_data.settings.lod_acceptable_pixel_error, render_data.settings.lod_bias);
+                                    if (runtime_data.lod_count > 0 && aabb_pixel_size * runtime_data.lods[runtime_data.lod_count - 1].lod_error < acceptable_error)
+                                    {
+                                        ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.15f, 1.0f), "Last lod is still under the error limit: mesh would use coarser lods if they existed.");
+                                    }
+
+                                    ImGuiTableFlags const lod_table_flags = ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg;
+                                    if (ImGui::BeginTable("Mesh Lod Table", 7, lod_table_flags))
+                                    {
+                                        ImGui::TableSetupColumn("Lod");
+                                        ImGui::TableSetupColumn("Triangles");
+                                        ImGui::TableSetupColumn("Tri %");
+                                        ImGui::TableSetupColumn("Meshlets");
+                                        ImGui::TableSetupColumn("Vertices");
+                                        ImGui::TableSetupColumn("Lod Error");
+                                        ImGui::TableSetupColumn("Est. Px Error");
+                                        ImGui::TableHeadersRow();
+                                        f32 const lod0_primitives = static_cast<f32>(std::max(runtime_data.lods[0].primitive_count, 1u));
+                                        for (u32 lod = 0; lod < runtime_data.lod_count; ++lod)
+                                        {
+                                            GPUMesh const & lod_mesh = runtime_data.lods[lod];
+                                            f32 const est_pixel_error = aabb_pixel_size * lod_mesh.lod_error;
+                                            bool const is_selected = lod == selected_lod;
+                                            if (is_selected)
+                                            {
+                                                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.4f, 0.85f, 0.45f, 1.0f));
+                                            }
+                                            ImGui::TableNextRow();
+                                            ImGui::TableSetColumnIndex(0);
+                                            ImGui::Text("%u%s", lod, is_selected ? " <" : "");
+                                            ImGui::TableSetColumnIndex(1);
+                                            ImGui::Text("%u", lod_mesh.primitive_count);
+                                            ImGui::TableSetColumnIndex(2);
+                                            ImGui::Text("%.1f%%", static_cast<f32>(lod_mesh.primitive_count) / lod0_primitives * 100.0f);
+                                            ImGui::TableSetColumnIndex(3);
+                                            ImGui::Text("%u", lod_mesh.meshlet_count);
+                                            ImGui::TableSetColumnIndex(4);
+                                            ImGui::Text("%u", lod_mesh.vertex_count);
+                                            ImGui::TableSetColumnIndex(5);
+                                            ImGui::Text("%.6f", lod_mesh.lod_error);
+                                            ImGui::TableSetColumnIndex(6);
+                                            if (!is_selected && est_pixel_error >= acceptable_error)
+                                            {
+                                                ImGui::TextDisabled("%.3f", est_pixel_error);
+                                            }
+                                            else
+                                            {
+                                                ImGui::Text("%.3f", est_pixel_error);
+                                            }
+                                            if (is_selected)
+                                            {
+                                                ImGui::PopStyleColor();
+                                            }
+                                        }
+                                        ImGui::EndTable();
+                                    }
                                 }
                             }
                             

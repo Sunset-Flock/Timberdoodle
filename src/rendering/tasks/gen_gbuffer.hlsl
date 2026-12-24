@@ -8,6 +8,7 @@
 #include "../../shader_shared/geometry.inl"
 #include "../../shader_shared/visbuffer.inl"
 #include "../../shader_shared/scene.inl"
+#include "../../shader_shared/rtgi.inl"
 
 DAXA_DECL_COMPUTE_TASK_HEAD_BEGIN(GenGbufferH)
 DAXA_TH_BUFFER_PTR(READ_WRITE_CONCURRENT, daxa_RWBufferPtr(RenderGlobalData), globals)
@@ -17,7 +18,12 @@ DAXA_TH_IMAGE_TYPED(WRITE, daxa::RWTexture2DId<daxa_u32>, face_normal_image)
 DAXA_TH_IMAGE_TYPED(WRITE, daxa::RWTexture2DId<daxa_u32>, detail_normal_image)
 DAXA_TH_IMAGE_TYPED(WRITE, daxa::RWTexture2DId<daxa_u32>, half_res_face_normal_image)
 DAXA_TH_IMAGE_TYPED(WRITE, daxa::RWTexture2DId<daxa_f32>, half_res_depth_image)
-DAXA_TH_IMAGE_TYPED(WRITE, daxa::RWTexture2DId<daxa_f32vec4>, half_res_albedo_image)
+// Half-res detail (shading) normal + perceptual roughness of the representative pixel, packed into one uint
+// (pack_normal_roughness). Only consumed by the RTGI specular path (ray directions + lobe-aware denoising).
+DAXA_TH_IMAGE_TYPED(WRITE, daxa::RWTexture2DId<daxa_u32>, half_res_normal_roughness_image)
+// Half-res linear albedo (.rgb) + metalness (.a) of the representative pixel, RGBA8 unorm. Read by the RTGI ray
+// demand (diffuse / specular ray share, rtgi_calc_ray_share).
+DAXA_TH_IMAGE_TYPED(WRITE, daxa::RWTexture2DId<daxa_f32vec4>, half_res_albedo_metalness_image)
 DAXA_TH_BUFFER_PTR(READ, daxa_BufferPtr(GPUMaterial), material_manifest)
 DAXA_TH_BUFFER_PTR(READ, daxa_BufferPtr(GPUMesh), meshes)
 DAXA_TH_BUFFER_PTR(READ, daxa_BufferPtr(daxa_f32mat4x3), combined_transforms)
@@ -36,6 +42,7 @@ struct GenGbufferPush
 
 #if DAXA_LANGUAGE == DAXA_LANGUAGE_SLANG
 #include "../../shader_lib/misc.hlsl"
+#include "../../shader_lib/depth_util.glsl"
 #include "../../shader_lib/visbuffer.hlsl"
 #include "../../shader_lib/shading.hlsl"
 
@@ -43,7 +50,9 @@ struct GenGbufferPush
 
 groupshared uint gs_face_normals[GEN_GBUFFER_X][GEN_GBUFFER_Y];
 groupshared float gs_depths[GEN_GBUFFER_X][GEN_GBUFFER_Y];
-groupshared float4 gs_albedos[GEN_GBUFFER_X][GEN_GBUFFER_Y];
+groupshared uint gs_detail_normals[GEN_GBUFFER_X][GEN_GBUFFER_Y];
+groupshared float gs_roughness[GEN_GBUFFER_X][GEN_GBUFFER_Y];
+groupshared float4 gs_albedo_metalness[GEN_GBUFFER_X][GEN_GBUFFER_Y];
 
 [[shader("compute")]]
 [numthreads(GEN_GBUFFER_X, GEN_GBUFFER_Y, 1)]
@@ -101,22 +110,29 @@ func entry_gen_gbuffer(uint2 dtid : SV_DispatchThreadID, uint2 gtid : SV_GroupTh
 
         const float3 face_normal = flip_face_normal_to_incoming(material_point.face_normal, primary_ray);
         const float3 detail_normal = flip_normal_on_face_normal(material_point.normal, face_normal);
+        const float3 geometry_normal = flip_normal_on_face_normal(material_point.geometry_normal, face_normal);
 
         const uint packed_face_normal = compress_normal_octahedral_32(face_normal);
         push.attachments.face_normal_image.get()[dtid] = packed_face_normal;
+
+        const uint packed_geometry_normal = compress_normal_octahedral_32(geometry_normal);
 
         const uint packed_detail_normal = compress_normal_octahedral_32(detail_normal);
         push.attachments.detail_normal_image.get()[dtid] = packed_detail_normal;
 
         gs_face_normals[gtid.x][gtid.y] = packed_face_normal;
         gs_depths[gtid.x][gtid.y] = depth;
-        gs_albedos[gtid.x][gtid.y] = float4(material_point.albedo, 1.0f);
+        gs_detail_normals[gtid.x][gtid.y] = packed_detail_normal;
+        gs_roughness[gtid.x][gtid.y] = material_point.roughness;
+        gs_albedo_metalness[gtid.x][gtid.y] = float4(saturate(material_point.albedo), material_point.metalness);
     }
     else
     {
         gs_face_normals[gtid.x][gtid.y] = 0u;
         gs_depths[gtid.x][gtid.y] = 0.0f;
-        gs_albedos[gtid.x][gtid.y] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        gs_detail_normals[gtid.x][gtid.y] = 0u;
+        gs_roughness[gtid.x][gtid.y] = 1.0f;
+        gs_albedo_metalness[gtid.x][gtid.y] = float4(0.0f, 0.0f, 0.0f, 0.0f);
     }
 
     GroupMemoryBarrierWithGroupSync();
@@ -138,43 +154,31 @@ func entry_gen_gbuffer(uint2 dtid : SV_DispatchThreadID, uint2 gtid : SV_GroupTh
             gs_face_normals[gtid.x + 1][gtid.y + 1]
         };
 
-#if 1
-        const float4 scaled_depths = square(depths);
-        const float avg_scaled_depth = sqrt(dot(scaled_depths, 1.0f) * 0.25f);
-        const float4 scaled_depth_differnces = abs(depths - avg_scaled_depth);
-        int best_depth_index = 0;
+        // Decode normals for all 4 pixels.
+        float3 normals_ws[4];
         [unroll]
-        for (uint i = 1; i < 4; ++i)
-        {
-            if (scaled_depth_differnces[i] < scaled_depth_differnces[best_depth_index])
-            {
-                best_depth_index = i;
-            }
-        }
-        
-        float closest_depth = depths[best_depth_index];
-        uint closest_face_normal = normals[best_depth_index];
-
-#else
-
-        float closest_depth = 0.0f;
-        uint closest_face_normal = 0u;
         for (uint i = 0; i < 4; ++i)
-        {
-            if (depths[i] > closest_depth)
-            {
-                closest_depth = depths[i];
-                closest_face_normal = normals[i];
-            }
-        }
+            normals_ws[i] = uncompress_normal_octahedral_32(normals[i]);
 
-#endif
+        // The half-res depth (only consumed by RTGI) is stored as linear view depth
+        // (infinite reversed-Z). Sky stays 0.
+        const float near_plane = push.attachments.globals->view_camera.near_plane;
+        float depths_vs[4];
+        [unroll]
+        for (uint i = 0; i < 4; ++i)
+            depths_vs[i] = depths[i] != 0.0f ? linearise_depth(depths[i], near_plane) : 0.0f;
 
-        push.attachments.half_res_depth_image.get()[half_out_idx] = closest_depth;
+        // Pick the 2x2 representative (see misc.hlsl).
+        const int best_depth_index = quad_downsample_representative(depths_vs);
+
+        uint closest_face_normal = normals[best_depth_index];
+        const uint2 best_gs = gtid + uint2(best_depth_index & 1, best_depth_index >> 1);
+
+        push.attachments.half_res_depth_image.get()[half_out_idx] = depths_vs[best_depth_index];
         push.attachments.half_res_face_normal_image.get()[half_out_idx] = closest_face_normal;
-        push.attachments.half_res_albedo_image.get()[half_out_idx] = float4(
-            gs_albedos[gtid.x + (best_depth_index & 1)][gtid.y + (best_depth_index >> 1)]
-        );
+        push.attachments.half_res_normal_roughness_image.get()[half_out_idx] = pack_normal_roughness(
+            uncompress_normal_octahedral_32(gs_detail_normals[best_gs.x][best_gs.y]), gs_roughness[best_gs.x][best_gs.y]);
+        push.attachments.half_res_albedo_metalness_image.get()[half_out_idx] = gs_albedo_metalness[best_gs.x][best_gs.y];
     }
 }
 

@@ -100,7 +100,7 @@ DAXA_DECL_BUFFER_PTR_ALIGN(GPUMeshLodGroup, 4)
 
 // GLSL shares this struct and has no sizeof, so the payload cannot be a computed array bound. The assert
 // below pins this to the largest material type, so it fails the build rather than silently drifting.
-#define GPU_MATERIAL_PAYLOAD_U64S 9
+#define GPU_MATERIAL_PAYLOAD_U64S 10
 
 struct SurfaceMaterial
 {
@@ -114,6 +114,10 @@ struct SurfaceMaterial
     daxa_b32 normal_compressed_bc5_rg;
     daxa_f32vec3 base_color;
     daxa_f32vec3 emissive_color;
+    // glTF metallic-roughness factors. Multiplied with the roughnes_metalness_id texture (G = roughness,
+    // B = metalness) when present.
+    daxa_f32 roughness_factor;
+    daxa_f32 metalness_factor;
 };
 
 struct CloudMaterial
@@ -145,7 +149,9 @@ static const SurfaceMaterial SURFACE_MATERIAL_FALLBACK = SurfaceMaterial(
     false,
     false,
     daxa_f32vec3(1,1,1),
-    daxa_f32vec3(0,0,0)
+    daxa_f32vec3(0,0,0),
+    1.0f,
+    0.0f
 );
 #endif
 

@@ -11,7 +11,6 @@
 
 #include "volumetric/volumetric.hpp"
 
-#include "rtao/rtao.inl"
 #include "path_trace/path_trace.inl"
 #include "path_trace/kajiya/brdf_fg.inl"
 #include "rtgi/rtgi.hpp"
@@ -28,6 +27,7 @@
 
 #include <daxa/types.hpp>
 #include <daxa/utils/pipeline_manager.hpp>
+#include <cmath>
 #include <thread>
 #include <variant>
 #include <iostream>
@@ -68,9 +68,9 @@ Renderer::Renderer(
     Window * window, GPUContext * gpu_context, Scene * scene, daxa::ImGuiRenderer * imgui_renderer, UIEngine * ui_engine)
     : render_context{std::make_unique<RenderContext>(gpu_context)}, window{window}, gpu_context{gpu_context}, scene{scene}, imgui_renderer{imgui_renderer}, ui_engine{ui_engine}
 {
+    render_context->render_data.rtgi_settings = rtgi_default_settings();
     meshlet_instances = create_task_buffer(gpu_context, size_of_meshlet_instance_buffer(), "meshlet_instances", "meshlet_instances_a");
     visible_mesh_instances = create_task_buffer(gpu_context, sizeof(VisibleMeshesList), "visible_mesh_instances", "visible_mesh_instances");
-    exposure_state = create_task_buffer(gpu_context, sizeof(AutoExposureState), "exposure state", "exposure_state");
     general_readback_buffer = gpu_context->device.create_buffer({
         .size = sizeof(ReadbackValues) * (MAX_GPU_FRAMES_IN_FLIGHT),
         .memory_flags = daxa::MemoryFlagBits::HOST_ACCESS_SEQUENTIAL_WRITE,
@@ -82,18 +82,13 @@ Renderer::Renderer(
         meshlet_instances,
         visible_meshlet_instances,
         visible_mesh_instances,
-        exposure_state,
     };
 
     swapchain_image = daxa::ExternalTaskImage{{.is_swapchain_image = true, .name = "swapchain_image"}};
     transmittance = daxa::ExternalTaskImage{{.name = "transmittance"}};
     multiscattering = daxa::ExternalTaskImage{{.name = "multiscattering"}};
     sky_ibl_cube = daxa::ExternalTaskImage{{.name = "sky ibl cube"}};
-    depth_history = daxa::ExternalTaskImage{{.name = "depth_history"}};
     path_trace_history = daxa::ExternalTaskImage{{.name = "path_trace_history"}};
-    normal_history = daxa::ExternalTaskImage{{.name = "normal_history"}};
-    rtao_history = daxa::ExternalTaskImage{{.name = "rtao_history"}};
-
     vsm_state.initialize_persitent_state(gpu_context);
     pgi_state.initialize(gpu_context->device);
 
@@ -101,21 +96,10 @@ Renderer::Renderer(
         transmittance,
         multiscattering,
         sky_ibl_cube,
-        depth_history,
         path_trace_history,
-        normal_history,
-        rtao_history,
     };
 
     frame_buffer_images = {
-        {
-            daxa::ImageInfo{
-                .format = daxa::Format::R32_SFLOAT,
-                .usage = daxa::ImageUsageFlagBits::SHADER_STORAGE | daxa::ImageUsageFlagBits::SHADER_SAMPLED | daxa::ImageUsageFlagBits::TRANSFER_SRC | daxa::ImageUsageFlagBits::TRANSFER_DST,
-                .name = "depth_history",
-            },
-            depth_history,
-        },
         {
             daxa::ImageInfo{
                 .format = daxa::Format::R16G16B16A16_SFLOAT,
@@ -123,22 +107,6 @@ Renderer::Renderer(
                 .name = "path_trace_history",
             },
             path_trace_history,
-        },
-        {
-            daxa::ImageInfo{
-                .format = daxa::Format::R32_UINT,
-                .usage = daxa::ImageUsageFlagBits::SHADER_STORAGE | daxa::ImageUsageFlagBits::SHADER_SAMPLED | daxa::ImageUsageFlagBits::TRANSFER_SRC | daxa::ImageUsageFlagBits::TRANSFER_DST,
-                .name = "normal_history",
-            },
-            normal_history,
-        },
-        {
-            daxa::ImageInfo{
-                .format = daxa::Format::R16G16B16A16_SFLOAT,
-                .usage = daxa::ImageUsageFlagBits::SHADER_SAMPLED | daxa::ImageUsageFlagBits::SHADER_STORAGE | daxa::ImageUsageFlagBits::TRANSFER_SRC | daxa::ImageUsageFlagBits::TRANSFER_DST,
-                .name = "rtao_history",
-            },
-            rtao_history,
         },
     };
 
@@ -151,6 +119,7 @@ Renderer::Renderer(
 
 Renderer::~Renderer()
 {
+    finish_shader_hotload();
     for (auto & tbuffer : buffers)
     {
         if (!tbuffer.id().is_empty())
@@ -168,6 +137,10 @@ Renderer::~Renderer()
     if (!general_readback_buffer.is_empty())
     {
         this->gpu_context->device.destroy_buffer(general_readback_buffer);
+    }
+    if (!screenshot_readback_buf.is_empty())
+    {
+        this->gpu_context->device.destroy_buffer(screenshot_readback_buf);
     }
     for (auto const & [name, rt_pipe] : this->gpu_context->ray_tracing_pipelines)
     {
@@ -191,16 +164,43 @@ Renderer::~Renderer()
     this->gpu_context->device.collect_garbage();
 }
 
-void Renderer::compile_pipelines()
+// Adapter task used to drive daxa's blocking_parallel_for with Timberdoodle's ThreadPool.
+struct DaxaParallelCompileTask : Task
 {
-    auto add_if_not_present = [&](auto & map, auto & list, auto compile_info)
+    void * daxa_task_user_data = {};
+    void (*daxa_task_fn)(void *, daxa::u32, daxa::u32) = {};
+    void callback(u32 chunk_index, u32 thread_index) override
     {
-        if (!map.contains(compile_info.name))
-        {
-            list.push_back(compile_info);
-        }
-    };
+        daxa_task_fn(daxa_task_user_data, chunk_index, thread_index);
+    }
+};
 
+static daxa::PipelineManagerParallelInfo make_pipeline_parallel_info(ThreadPool & thread_pool)
+{
+    return daxa::PipelineManagerParallelInfo{
+        .user_data = &thread_pool,
+        .blocking_parallel_for = [](void * pool_ptr, daxa::u32 count, void * task_user_data, void (*task_fn)(void *, daxa::u32, daxa::u32))
+        {
+            auto & pool = *static_cast<ThreadPool *>(pool_ptr);
+            auto task = std::make_shared<DaxaParallelCompileTask>();
+            task->daxa_task_user_data = task_user_data;
+            task->daxa_task_fn        = task_fn;
+            task->chunk_count         = count;
+            pool.blocking_dispatch(task);
+        },
+        // +1: blocking_dispatch also uses the calling thread as a worker.
+        .worker_thread_count = thread_pool.thread_count() + 1,
+        .print_user_data = nullptr,
+        .print_fn = [](void *, char const * msg, daxa::u32, daxa::u32, daxa::u32)
+        {
+            std::cout << msg << "\n";
+        },
+    };
+}
+
+void Renderer::compile_pipelines(ThreadPool & in_thread_pool)
+{
+    thread_pool = &in_thread_pool;
     std::vector<daxa::RasterPipelineCompileInfo2> rasters = {
         {draw_visbuffer_mesh_shader_pipelines[0]},
         {draw_visbuffer_mesh_shader_pipelines[1]},
@@ -213,31 +213,31 @@ void Renderer::compile_pipelines()
         {draw_shader_debug_lines_pipeline_compile_info()},
         {pgi_draw_debug_probes_compile_info()},
     };
-    for (auto info : rasters)
-    {
-        auto compilation_result = this->gpu_context->pipeline_manager.add_raster_pipeline2(info);
-        if (compilation_result.value()->is_valid())
-        {
-            std::cout << fmt::format("[Renderer::compile_pipelines()] SUCCESFULLY compiled pipeline {}", info.name) << std::endl;
-        }
-        else
-        {
-            std::cout << fmt::format("[Renderer::compile_pipelines()] FAILED to compile pipeline {} with message \n {}", info.name,
-                             compilation_result.message())
-                      << std::endl;
-        }
-        this->gpu_context->raster_pipelines[info.name] = compilation_result.value();
-    }
     std::vector<daxa::ComputePipelineCompileInfo2> computes = {
-        {rtgi_trace_diffuse_compute_compile_info()},
-        {rtgi_temporal_compile_info()},
+        {rtgi_temporal_reproject_compile_info()},
+        {rtgi_temporal_accumulate_compile_info()},
         {rtgi_pre_filter_prepare_compile_info()},
         {rtgi_pre_blur_compile_info()},
-        {rtgi_post_blur_compile_info()},
-        {rtgi_upscale_diffuse_compile_info()},
+        {rtgi_atrous_post_blur_compile_info()},
+        {rtgi_upscale_compile_info()},
+        {rtgi_hash_grid_query_compile_info()},
+        {rtgi_hash_grid_allocate_compile_info()},
+        {rtgi_hash_grid_scatter_compile_info()},
+        {rtgi_hash_grid_blend_compile_info()},
+        {rtgi_hash_grid_debug_compile_info()},
+        {rtgi_distribute_rays_compile_info()},
+        {rtgi_blend_rays_compile_info()},
+        {rtgi_shade_sharp_compile_info()},
+        {rtgi_shade_coarse_compile_info()},
+        {rtgi_shade_miss_compile_info()},
+        {rtgi_guide_resample_horizontal_compile_info()},
+        {rtgi_guide_resample_vertical_compile_info()},
         {gen_hiz_pipeline_compile_info2()},
         {pgi_update_probe_texels_pipeline_compile_info()},
         {pgi_update_probes_compile_info()},
+        {pgi_inspect_compile_info()},
+        {pgi_trace_integrate_compile_info()},
+        {pgi_atlas_maintenance_compile_info()},
         {pgi_pre_update_probes_compute_compile_info()},
         {pgi_eval_screen_irradiance_compute_compile_info()},
         {cull_meshlets_compute_pipeline_compile_info()},
@@ -245,6 +245,7 @@ void Renderer::compile_pipelines()
         {write_swapchain_pipeline_compile_info2()},
         {write_swapchain_debug_pipeline_compile_info2()},
         {shade_opaque_pipeline_compile_info()},
+        {shade_opaque_debug_pipeline_compile_info()},
         {expand_meshes_pipeline_compile_info()},
         {prefix_sum_command_write_pipeline_compile_info()},
         {prefix_sum_upsweep_pipeline_compile_info()},
@@ -256,6 +257,7 @@ void Renderer::compile_pipelines()
         {gen_luminace_histogram_pipeline_compile_info()},
         {gen_luminace_average_pipeline_compile_info()},
         {vsm_free_wrapped_pages_pipeline_compile_info()},
+        {vsm_free_moved_light_pages_pipeline_compile_info()},
         {vsm_invalidate_directional_pages_pipeline_compile_info()},
         {vsm_force_always_resident_pages_pipeline_compile_info()},
         {vsm_mark_required_pages_pipeline_compile_info()},
@@ -270,7 +272,6 @@ void Renderer::compile_pipelines()
         {vsm_recreate_shadow_map_pipeline_compile_info()},
         {vsm_get_debug_statistics_pipeline_compile_info()},
         {draw_visbuffer_write_command_pipeline_compile_info()},
-        {rtao_denoiser_pipeline_info()},
         {gen_gbuffer_pipeline_compile_info()},
         {brdf_fg_compute_pipeline_info()},
         {cull_lights_compile_info()},
@@ -280,57 +281,101 @@ void Renderer::compile_pipelines()
         {raymarch_clouds_debug_compile_info()},
         {compose_clouds_compile_info()},
     };
-    for (auto const & info : computes)
-    {
-        auto compilation_result = this->gpu_context->pipeline_manager.add_compute_pipeline2(info);
-        if (compilation_result.value()->is_valid())
-        {
-            std::cout << fmt::format("[Renderer::compile_pipelines()] SUCCESFULLY compiled pipeline {}", info.name) << std::endl;
-        }
-        else
-        {
-            std::cout << fmt::format("[Renderer::compile_pipelines()] FAILED to compile pipeline {} with message \n {}", info.name,
-                             compilation_result.message())
-                      << std::endl;
-        }
-        this->gpu_context->compute_pipelines[info.name] = compilation_result.value();
-    }
-
-    std::vector<daxa::RayTracingPipelineCompileInfo2> ray_tracing = {
-        {ray_trace_ao_rt_pipeline_info()},
+    std::vector<daxa::RayTracingPipelineCompileInfo2> ray_tracings = {
         {pgi_trace_probe_lighting_pipeline_compile_info()},
         {reference_path_trace_rt_pipeline_info()},
-        {rtgi_trace_diffuse_compile_info()},
+        {rtgi_trace_compile_info()},
+        {rtgi_trace_pioneer_compile_info()},
+        {rtgi_trace_split_compile_info()},
     };
-    for (auto const & info : ray_tracing)
+
+    auto batch = gpu_context->pipeline_manager.compile_pipelines_parallel(
+        std::move(computes), std::move(rasters), std::move(ray_tracings),
+        make_pipeline_parallel_info(in_thread_pool));
+
+    // Store results into gpu_context maps (serial; all parallel work is done).
+    for (auto & r : batch.compute)
     {
-        auto compilation_result = this->gpu_context->pipeline_manager.add_ray_tracing_pipeline2(info);
-        if (compilation_result.value()->is_valid())
-        {
-            std::cout << fmt::format("[Renderer::compile_pipelines()] SUCCESFULLY compiled pipeline {}", info.name) << std::endl;
-        }
-        else
-        {
-            std::cout << fmt::format("[Renderer::compile_pipelines()] FAILED to compile pipeline {} with message \n {}", info.name,
-                             compilation_result.message())
-                      << std::endl;
-        }
-        this->gpu_context->ray_tracing_pipelines[info.name].pipeline = compilation_result.value();
-        auto sbt_info = gpu_context->ray_tracing_pipelines[info.name].pipeline->create_default_sbt();
-        this->gpu_context->ray_tracing_pipelines[info.name].sbt = sbt_info.table;
-        this->gpu_context->ray_tracing_pipelines[info.name].sbt_buffer = sbt_info.buffer;
+        if (r.is_err()) { std::cout << fmt::format("[compile_pipelines] ERROR compute: {}\n", r.message()); continue; }
+        std::string const name{r.value()->info().name.c_str()};
+        if (!r.value()->is_valid())
+            std::cout << fmt::format("[compile_pipelines] INVALID compute {} : {}\n", name, r.message());
+        gpu_context->compute_pipelines[name] = r.value();
+    }
+    for (auto & r : batch.raster)
+    {
+        if (r.is_err()) { std::cout << fmt::format("[compile_pipelines] ERROR raster: {}\n", r.message()); continue; }
+        std::string const name{r.value()->info().name.c_str()};
+        if (!r.value()->is_valid())
+            std::cout << fmt::format("[compile_pipelines] INVALID raster {} : {}\n", name, r.message());
+        gpu_context->raster_pipelines[name] = r.value();
+    }
+    for (auto & r : batch.ray_tracing)
+    {
+        if (r.is_err()) { std::cout << fmt::format("[compile_pipelines] ERROR rt: {}\n", r.message()); continue; }
+        std::string const name{r.value()->info().name.c_str()};
+        if (!r.value()->is_valid())
+            std::cout << fmt::format("[compile_pipelines] INVALID rt {} : {}\n", name, r.message());
+        gpu_context->ray_tracing_pipelines[name].pipeline = r.value();
+        auto sbt_info = gpu_context->ray_tracing_pipelines[name].pipeline->create_default_sbt();
+        gpu_context->ray_tracing_pipelines[name].sbt        = sbt_info.table;
+        gpu_context->ray_tracing_pipelines[name].sbt_buffer = sbt_info.buffer;
     }
 
     while (!gpu_context->pipeline_manager.all_pipelines_valid())
     {
-        auto const result = gpu_context->pipeline_manager.reload_all();
-        if (daxa::holds_alternative<daxa::PipelineReloadError>(result))
-        {
-            std::cout << daxa::get<daxa::PipelineReloadError>(result).message << std::endl;
-        }
+        reload_pipelines_parallel();
         using namespace std::literals;
         std::this_thread::sleep_for(30ms);
     }
+}
+
+static void apply_pipeline_reload_result(GPUContext * gpu_context, daxa::PipelineReloadResult const & result)
+{
+    if (daxa::holds_alternative<daxa::PipelineReloadError>(result))
+    {
+        std::cout << daxa::get<daxa::PipelineReloadError>(result).message << std::endl;
+    }
+    if (daxa::holds_alternative<daxa::PipelineReloadSuccess>(result))
+    {
+        // Rebuild SBTs for any reloaded ray tracing pipelines.
+        for (auto & [name, pipe] : gpu_context->ray_tracing_pipelines)
+        {
+            gpu_context->device.destroy_buffer(pipe.sbt_buffer);
+            auto sbt_info = pipe.pipeline->create_default_sbt();
+            pipe.sbt        = sbt_info.table;
+            pipe.sbt_buffer = sbt_info.buffer;
+        }
+    }
+}
+
+void Renderer::reload_pipelines_parallel()
+{
+    finish_shader_hotload();
+    apply_pipeline_reload_result(gpu_context, gpu_context->pipeline_manager.reload_all_parallel(make_pipeline_parallel_info(*thread_pool)));
+}
+
+void Renderer::begin_shader_hotload()
+{
+    finish_shader_hotload();
+    shader_hotload_future = std::async(std::launch::async, [this]()
+    {
+        return gpu_context->pipeline_manager.reload_all_parallel(make_pipeline_parallel_info(*thread_pool));
+    });
+}
+
+void Renderer::finish_shader_hotload()
+{
+    if (!shader_hotload_future.valid())
+    {
+        return;
+    }
+    auto const result = shader_hotload_future.get();
+    if (daxa::holds_alternative<daxa::PipelineReloadSuccess>(result))
+    {
+        std::cout << "Successfully reloaded!\n";
+    }
+    apply_pipeline_reload_result(gpu_context, result);
 }
 
 void Renderer::recreate_sky_luts()
@@ -383,6 +428,18 @@ void Renderer::recreate_framebuffer()
         new_info.size = {render_context->render_data.settings.render_target_size.x, render_context->render_data.settings.render_target_size.y, 1};
         timg.set_image(this->gpu_context->device.create_image(new_info));
     }
+
+    if (!screenshot_readback_buf.is_empty())
+    {
+        gpu_context->device.destroy_buffer(screenshot_readback_buf);
+    }
+    screenshot_width = static_cast<u32>(window->size.x);
+    screenshot_height = static_cast<u32>(window->size.y);
+    screenshot_readback_buf = gpu_context->device.create_buffer({
+        .size = screenshot_width * screenshot_height * 4u,
+        .memory_flags = daxa::MemoryFlagBits::HOST_ACCESS_SEQUENTIAL_WRITE,
+        .name = "screenshot readback buffer",
+    });
 }
 
 void Renderer::clear_select_buffers()
@@ -401,8 +458,6 @@ void Renderer::clear_select_buffers()
                     auto mesh_instances_address = ti.device_address(meshlet_instances.view()).value();
                     MeshletInstancesBufferHead mesh_instances_reset = make_meshlet_instance_buffer_head(mesh_instances_address);
                     allocate_fill_copy(ti, mesh_instances_reset, ti.get(meshlet_instances)); }));
-    tg.register_image(rtao_history);
-    tg.clear_image({rtao_history.view(), {}, daxa::QUEUE_MAIN, "clear rtao history"});
     tg.register_buffer(visible_meshlet_instances);
     tg.clear_buffer({.buffer = visible_meshlet_instances, .size = sizeof(u32), .clear_value = 0});
 
@@ -553,22 +608,14 @@ auto Renderer::create_main_task_graph() -> daxa::TaskGraph
     tg.register_image(pgi_state.probe_visibility);
     tg.register_image(pgi_state.probe_info);
     tg.register_image(pgi_state.cell_requests);
+    tg.register_buffer(pgi_state.probe_ray_cdf);
+    tg.register_buffer(pgi_state.probe_atlas_allocator);
 
-    daxa::TaskImageView clocks_image = daxa::NullTaskImage;
-
-    if (render_context->render_data.settings.debug_draw_mode == DEBUG_DRAW_MODE_PGI_EVAL_CLOCKS ||
-        render_context->render_data.settings.debug_draw_mode == DEBUG_DRAW_MODE_RTAO_TRACE_CLOCKS)
-    {
-        clocks_image = tg.create_task_image({
-            .format = daxa::Format::R32_UINT,
-            .size = {
-                render_context->render_data.settings.render_target_size.x,
-                render_context->render_data.settings.render_target_size.y,
-                1,
-            },
-            .name = "clocks_image",
-        });
-    }
+    auto exposure_state = tg.create_task_buffer({
+        .size = sizeof(AutoExposureState),
+        .lifetime_type = daxa::TaskResourceLifetimeType::PERSISTENT_DOUBLE_BUFFER,
+        .name = "exposure_state",
+    });
 
     auto debug_image = tg.create_task_image({
         .format = daxa::Format::R32G32B32A32_SFLOAT,
@@ -581,24 +628,6 @@ auto Renderer::create_main_task_graph() -> daxa::TaskGraph
     });
     tg.clear_image({debug_image, std::array{0.0f, 0.0f, 0.0f, 0.0f}});
 
-    tg.add_task(daxa::InlineTask::Transfer("readback shader debug")
-            .reads(render_context->tgpu_render_data)
-            .executes(
-                [=](daxa::TaskInterface ti)
-                {
-                    u32 const index = ((gpu_context->shader_debug_context.frame_index) % MAX_GPU_FRAMES_IN_FLIGHT);
-                    std::memcpy(&gpu_context->shader_debug_context.shader_debug_output, ti.device.buffer_host_address(gpu_context->shader_debug_context.readback_queue).value(), sizeof(ShaderDebugOutput));
-                    // Set the currently recording frame to write its debug output to the slot we just read from.
-                    ti.recorder.copy_buffer_to_buffer({
-                        .src_buffer = gpu_context->shader_debug_context.buffer,
-                        .dst_buffer = gpu_context->shader_debug_context.readback_queue,
-                        .src_offset = offsetof(ShaderDebugBufferHead, gpu_output),
-                        .dst_offset = sizeof(ShaderDebugOutput) * index,
-                        .size = sizeof(ShaderDebugOutput),
-                    }); 
-                }
-            )
-        );
     tg.add_task(daxa::InlineTask::Transfer("update global buffers")
             .writes(render_context->tgpu_render_data)
             .executes(
@@ -607,6 +636,36 @@ auto Renderer::create_main_task_graph() -> daxa::TaskGraph
                     allocate_fill_copy(ti, render_context->render_data, ti.get(render_context->tgpu_render_data));
                     gpu_context->shader_debug_context.update_debug_buffer(ti.device, ti.recorder, *ti.allocator);
                     render_context->render_times.reset_timestamps_for_current_frame(ti.recorder);
+                }));
+
+    tg.add_task(daxa::InlineTask::Transfer("upload flashlight")
+            .writes(scene->_gpu_spot_lights)
+            .executes(
+                [=](daxa::TaskInterface ti)
+                {
+                    if (render_context->flashlight_spot_index.has_value())
+                    {
+                        allocate_fill_copy(ti, render_context->flashlight_gpu, ti.get(scene->_gpu_spot_lights), render_context->flashlight_spot_index.value() * sizeof(GPUSpotLight));
+                    }
+                }));
+
+    // After the full render_data upload, overwrite the GPU-only exposure fields with last frame's auto
+    // exposure (exposure_state.previous()) so every shader that reads globals gets the current exposure.
+    // Auto exposure is one frame delayed, so previous() is exactly the exposure to render this frame with.
+    auto const exposure_prev_view = exposure_state.previous();
+    tg.add_task(daxa::InlineTask::Transfer("copy exposure into globals")
+            .reads(exposure_prev_view)
+            .writes(render_context->tgpu_render_data)
+            .executes(
+                [=](daxa::TaskInterface ti)
+                {
+                    ti.recorder.copy_buffer_to_buffer({
+                        .src_buffer = ti.get(exposure_prev_view).id,
+                        .dst_buffer = ti.get(render_context->tgpu_render_data).id,
+                        .src_offset = offsetof(AutoExposureState, exposure),
+                        .dst_offset = offsetof(RenderGlobalData, exposure),
+                        .size = sizeof(daxa_f32) * 3, // exposure + ev + inv_exposure
+                    });
                 }));
 
     if (render_context->render_data.settings.enable_async_compute)
@@ -623,7 +682,7 @@ auto Renderer::create_main_task_graph() -> daxa::TaskGraph
         .size = {render_context->render_data.sky_settings.sky_dimensions.x, render_context->render_data.sky_settings.sky_dimensions.y, 1},
         .name = "sky look up table",
     });
-    auto luminance_histogram = tg.create_task_buffer({.size = sizeof(u32) * (LUM_HISTOGRAM_BIN_COUNT), .name = "luminance_histogram"});
+    auto luminance_histogram = tg.create_task_buffer({.size = sizeof(AutoExposureHistogram), .lifetime_type = daxa::TaskResourceLifetimeType::PERSISTENT, .name = "luminance_histogram"});
 
     auto misc_tasks_queue = render_context->render_data.settings.enable_async_compute ? daxa::QUEUE_COMPUTE_0 : daxa::QUEUE_MAIN;
     auto tlas_build_task_queue = render_context->render_data.settings.enable_async_compute ? daxa::QUEUE_COMPUTE_0 : daxa::QUEUE_MAIN;
@@ -665,18 +724,39 @@ auto Renderer::create_main_task_graph() -> daxa::TaskGraph
             .executes(
                 [=](daxa::TaskInterface ti)
                 {
-                    render_context->render_times.start_gpu_timer(ti.recorder, RenderTimes::index<"MISC", "BUILD_TLAS">());
+                    auto gpu_timer = render_context->render_times.scoped_gpu_timer(ti.recorder, RenderTimes::index<"MISC", "BUILD_TLAS">());
                     scene->build_tlas_from_mesh_instances(ti.recorder, ti.id(scene_main_tlas));
-                    render_context->render_times.end_gpu_timer(ti.recorder, RenderTimes::index<"MISC", "BUILD_TLAS">());
                 }));
 
     ///
     /// === Misc Tasks End ===
     ///
 
-    auto const visbuffer_ret = raster_visbuf::task_draw_visbuffer_all({tg, render_context, scene, meshlet_instances, visible_meshlet_instances, debug_image, depth_history});
+    daxa::TaskImageView main_camera_depth_f32 = tg.create_task_image({
+        .format = daxa::Format::R32_SFLOAT,
+        .size = {render_context->render_data.settings.render_target_size.x, render_context->render_data.settings.render_target_size.y, 1},
+        .lifetime_type = daxa::TaskResourceLifetimeType::PERSISTENT_DOUBLE_BUFFER,
+        .name = "main_camera_depth_f32",
+    });
+
+    auto const visbuffer_ret = raster_visbuf::task_draw_visbuffer_all({
+        .tg = tg,
+        .render_context = render_context,
+        .scene = scene,
+        .meshlet_instances = meshlet_instances,
+        .visible_meshlet_instances = visible_meshlet_instances,
+        .debug_image = debug_image,
+        .depth_f32 = main_camera_depth_f32.previous(),
+    });
     daxa::TaskImageView main_camera_visbuffer = visbuffer_ret.main_camera_visbuffer;
     daxa::TaskImageView main_camera_depth = visbuffer_ret.main_camera_depth;
+
+    tg.add_task(daxa::HeadTask<CopyDepthH::Info>()
+        .head_views(CopyDepthH::Info::Views{
+            .depth_src = main_camera_depth,
+            .depth_dst_f32 = main_camera_depth_f32.current(),
+        })
+        .executes(copy_depth_callback, render_context.get()));
     daxa::TaskImageView view_camera_visbuffer = visbuffer_ret.view_camera_visbuffer;
     daxa::TaskImageView view_camera_depth = visbuffer_ret.view_camera_depth;
     daxa::TaskImageView overdraw_image = visbuffer_ret.view_camera_overdraw;
@@ -689,29 +769,43 @@ auto Renderer::create_main_task_graph() -> daxa::TaskGraph
     daxa::TaskImageView main_camera_detail_normal_image = tg.create_task_image({
         .format = GBUFFER_NORMAL_FORMAT,
         .size = {render_context->render_data.settings.render_target_size.x, render_context->render_data.settings.render_target_size.y, 1},
+        .lifetime_type = daxa::TaskResourceLifetimeType::PERSISTENT_DOUBLE_BUFFER,
         .name = "main_camera_detail_normal_image",
     });
     daxa::TaskImageView view_camera_face_normal_image = main_camera_face_normal_image;
-    daxa::TaskImageView view_camera_detail_normal_image = main_camera_detail_normal_image;
+    daxa::TaskImageView view_camera_detail_normal_image = main_camera_detail_normal_image.current();
 
     daxa::TaskImageView main_camera_half_res_face_normal_image = tg.create_task_image({
         .format = GBUFFER_NORMAL_FORMAT,
         .size = {render_context->render_data.settings.render_target_size.x / 2, render_context->render_data.settings.render_target_size.y / 2, 1},
+        .lifetime_type = daxa::TaskResourceLifetimeType::PERSISTENT_DOUBLE_BUFFER,
         .name = "main_camera_half_res_face_normal_image",
     });
     daxa::TaskImageView main_camera_half_res_depth_image = tg.create_task_image({
         .format = daxa::Format::R32_SFLOAT,
         .size = {render_context->render_data.settings.render_target_size.x / 2, render_context->render_data.settings.render_target_size.y / 2, 1},
+        .lifetime_type = daxa::TaskResourceLifetimeType::PERSISTENT_DOUBLE_BUFFER,
         .name = "main_camera_half_res_depth_image",
-    });
-    daxa::TaskImageView main_camera_half_res_albedo_image = tg.create_task_image({
-        .format = daxa::Format::R8G8B8A8_UNORM,
-        .size = {render_context->render_data.settings.render_target_size.x / 2, render_context->render_data.settings.render_target_size.y / 2, 1},
-        .name = "main_camera_half_res_albedo_image",
     });
     daxa::TaskImageView view_camera_half_res_face_normal_image = main_camera_half_res_face_normal_image;
     daxa::TaskImageView view_camera_half_res_depth_image = main_camera_half_res_depth_image;
-    daxa::TaskImageView view_camera_half_res_albedo_image = main_camera_half_res_albedo_image;
+    // Half-res detail normal + roughness of the representative pixel (pack_normal_roughness), only read by the RTGI
+    // specular path. Persistent double buffer: the specular reprojection tests it against the previous frame.
+    auto create_half_res_normal_roughness = [&](std::string_view prefix) -> daxa::TaskImageView
+    {
+        auto const half_size = daxa::Extent3D{render_context->render_data.settings.render_target_size.x / 2, render_context->render_data.settings.render_target_size.y / 2, 1};
+        return tg.create_task_image({.format = daxa::Format::R32_UINT, .size = half_size, .lifetime_type = daxa::TaskResourceLifetimeType::PERSISTENT_DOUBLE_BUFFER, .name = std::string(prefix) + "_half_res_normal_roughness_image"});
+    };
+    daxa::TaskImageView main_camera_half_res_normal_roughness_image = create_half_res_normal_roughness("main_camera");
+    daxa::TaskImageView view_camera_half_res_normal_roughness_image = main_camera_half_res_normal_roughness_image;
+    // Half-res albedo + metalness of the representative pixel (RGBA8), read by the RTGI ray demand.
+    auto create_half_res_albedo_metalness = [&](std::string_view prefix) -> daxa::TaskImageView
+    {
+        auto const half_size = daxa::Extent3D{render_context->render_data.settings.render_target_size.x / 2, render_context->render_data.settings.render_target_size.y / 2, 1};
+        return tg.create_task_image({.format = daxa::Format::R8G8B8A8_UNORM, .size = half_size, .name = std::string(prefix) + "_half_res_albedo_metalness_image"});
+    };
+    daxa::TaskImageView main_camera_half_res_albedo_metalness_image = create_half_res_albedo_metalness("main_camera");
+    daxa::TaskImageView view_camera_half_res_albedo_metalness_image = main_camera_half_res_albedo_metalness_image;
 
     tg.add_task(daxa::HeadTask<GenGbufferH::Info>()
             .head_views(GenGbufferH::Info::Views{
@@ -719,10 +813,11 @@ auto Renderer::create_main_task_graph() -> daxa::TaskGraph
                 .debug_image = debug_image,
                 .vis_image = main_camera_visbuffer,
                 .face_normal_image = main_camera_face_normal_image,
-                .detail_normal_image = main_camera_detail_normal_image,
-                .half_res_face_normal_image = main_camera_half_res_face_normal_image,
-                .half_res_depth_image = main_camera_half_res_depth_image,
-                .half_res_albedo_image = main_camera_half_res_albedo_image,
+                .detail_normal_image = main_camera_detail_normal_image.current(),
+                .half_res_face_normal_image = main_camera_half_res_face_normal_image.current(),
+                .half_res_depth_image = main_camera_half_res_depth_image.current(),
+                .half_res_normal_roughness_image = main_camera_half_res_normal_roughness_image.current(),
+                .half_res_albedo_metalness_image = main_camera_half_res_albedo_metalness_image,
                 .material_manifest = scene->_gpu_material_manifest.view(),
                 .meshes = scene->_gpu_mesh_manifest.view(),
                 .combined_transforms = scene->_gpu_entity_combined_transforms.view(),
@@ -740,26 +835,31 @@ auto Renderer::create_main_task_graph() -> daxa::TaskGraph
             .size = {render_context->render_data.settings.render_target_size.x, render_context->render_data.settings.render_target_size.y, 1},
             .name = "view_camera_geo_normal_image",
         });
-        view_camera_detail_normal_image = tg.create_task_image({
-            .format = GBUFFER_NORMAL_FORMAT,
-            .size = {render_context->render_data.settings.render_target_size.x, render_context->render_data.settings.render_target_size.y, 1},
-            .name = "view_camera_detail_normal_image",
-        });
-        view_camera_half_res_face_normal_image = tg.create_task_image({
-            .format = GBUFFER_NORMAL_FORMAT,
-            .size = {render_context->render_data.settings.render_target_size.x / 2, render_context->render_data.settings.render_target_size.y / 2, 1},
-            .name = "view_camera_half_res_face_normal_image",
-        });
-        view_camera_half_res_depth_image = tg.create_task_image({
-            .format = daxa::Format::R32_SFLOAT,
-            .size = {render_context->render_data.settings.render_target_size.x / 2, render_context->render_data.settings.render_target_size.y / 2, 1},
-            .name = "view_camera_half_res_depth_image",
-        });
-        view_camera_half_res_albedo_image = tg.create_task_image({
-            .format = daxa::Format::R16G16B16A16_SFLOAT,
-            .size = {render_context->render_data.settings.render_target_size.x / 2, render_context->render_data.settings.render_target_size.y / 2, 1},
-            .name = "view_camera_half_res_albedo_image",
-        });
+        {
+            auto obs_detail_normal = tg.create_task_image({
+                .format = GBUFFER_NORMAL_FORMAT,
+                .size = {render_context->render_data.settings.render_target_size.x, render_context->render_data.settings.render_target_size.y, 1},
+                .lifetime_type = daxa::TaskResourceLifetimeType::PERSISTENT_DOUBLE_BUFFER,
+                .name = "view_camera_detail_normal_image",
+            });
+            view_camera_detail_normal_image = obs_detail_normal.current();
+            auto obs_half_res_normals = tg.create_task_image({
+                .format = GBUFFER_NORMAL_FORMAT,
+                .size = {render_context->render_data.settings.render_target_size.x / 2, render_context->render_data.settings.render_target_size.y / 2, 1},
+                .lifetime_type = daxa::TaskResourceLifetimeType::PERSISTENT_DOUBLE_BUFFER,
+                .name = "view_camera_half_res_face_normal_image",
+            });
+            auto obs_half_res_depth = tg.create_task_image({
+                .format = daxa::Format::R32_SFLOAT,
+                .size = {render_context->render_data.settings.render_target_size.x / 2, render_context->render_data.settings.render_target_size.y / 2, 1},
+                .lifetime_type = daxa::TaskResourceLifetimeType::PERSISTENT_DOUBLE_BUFFER,
+                .name = "view_camera_half_res_depth_image",
+            });
+            view_camera_half_res_face_normal_image = obs_half_res_normals;
+            view_camera_half_res_depth_image = obs_half_res_depth;
+            view_camera_half_res_normal_roughness_image = create_half_res_normal_roughness("view_camera");
+            view_camera_half_res_albedo_metalness_image = create_half_res_albedo_metalness("view_camera");
+        }
         tg.add_task(daxa::HeadTask<GenGbufferH::Info>()
                 .head_views(GenGbufferH::Info::Views{
                     .globals = render_context->tgpu_render_data.view(),
@@ -767,9 +867,10 @@ auto Renderer::create_main_task_graph() -> daxa::TaskGraph
                     .vis_image = view_camera_visbuffer,
                     .face_normal_image = view_camera_face_normal_image,
                     .detail_normal_image = view_camera_detail_normal_image,
-                    .half_res_face_normal_image = view_camera_half_res_face_normal_image,
-                    .half_res_depth_image = view_camera_half_res_depth_image,
-                    .half_res_albedo_image = view_camera_half_res_albedo_image,
+                    .half_res_face_normal_image = view_camera_half_res_face_normal_image.current(),
+                    .half_res_depth_image = view_camera_half_res_depth_image.current(),
+                    .half_res_normal_roughness_image = view_camera_half_res_normal_roughness_image.current(),
+                    .half_res_albedo_metalness_image = view_camera_half_res_albedo_metalness_image,
                     .material_manifest = scene->_gpu_material_manifest.view(),
                     .meshes = scene->_gpu_mesh_manifest.view(),
                     .combined_transforms = scene->_gpu_entity_combined_transforms.view(),
@@ -873,7 +974,7 @@ auto Renderer::create_main_task_graph() -> daxa::TaskGraph
 
     daxa::TaskBufferView pgi_indirections = daxa::NullTaskBuffer;
     daxa::TaskImageView pgi_screen_irrdiance = daxa::NullTaskImage;
-    daxa::TaskImageView pgi_irradiance = daxa::NullTaskImage;
+    daxa::TaskImageView pgi_color = daxa::NullTaskImage;
     daxa::TaskImageView pgi_visibility = daxa::NullTaskImage;
     daxa::TaskImageView pgi_info = daxa::NullTaskImage;
     daxa::TaskImageView pgi_requests = daxa::NullTaskImage;
@@ -896,12 +997,12 @@ auto Renderer::create_main_task_graph() -> daxa::TaskGraph
             vsm_point_spot_page_table_view,
         });
         pgi_indirections = ret.pgi_indirections;
-        pgi_irradiance = ret.pgi_irradiance;
+        pgi_color = ret.pgi_color;
         pgi_visibility = ret.pgi_visibility;
         pgi_info = ret.pgi_info;
         pgi_requests = ret.pgi_requests;
 
-        if (!render_context->render_data.rtgi_settings.enabled)
+        if (render_context->render_data.settings.diffuse_gi == GI_DIFFUSE_PROBES)
         {
             pgi_screen_irrdiance = task_pgi_eval_screen_irradiance({
                 tg,
@@ -909,64 +1010,17 @@ auto Renderer::create_main_task_graph() -> daxa::TaskGraph
                 pgi_state,
                 main_camera_depth,
                 main_camera_face_normal_image,
-                main_camera_detail_normal_image,
+                main_camera_detail_normal_image.current(),
                 debug_image,
-                clocks_image,
             });
         }
     }
 
     daxa::TaskImageView ao_image = daxa::NullTaskImage;
-    if (render_context->render_data.ao_settings.mode == AMBIENT_OCCLUSION_MODE_RTAO)
-    {
-        auto ao_raw_image_info = daxa::TaskImageInfo{
-            .format = daxa::Format::R16G16B16A16_SFLOAT,
-            .size = {
-                render_context->render_data.settings.render_target_size.x,
-                render_context->render_data.settings.render_target_size.y,
-                1,
-            },
-            .name = "ao_raw_image",
-        };
-        auto ao_raw_image = tg.create_task_image(ao_raw_image_info);
-        auto ao_image_info = ao_raw_image_info;
-        ao_image_info.name = "ao_image";
-        ao_image = tg.create_task_image(ao_image_info);
-        tg.clear_image({ao_raw_image, std::array{0.0f, 0.0f, 0.0f, 0.0f}});
-        tg.clear_image({ao_image, std::array{0.0f, 0.0f, 0.0f, 0.0f}});
-        tg.add_task(daxa::HeadTask<RayTraceAmbientOcclusionH::Info>()
-                .head_views(RayTraceAmbientOcclusionH::Info::Views{
-                    .globals = render_context->tgpu_render_data.view(),
-                    .debug_image = debug_image,
-                    .clocks_image = clocks_image,
-                    .rtao_raw_image = ao_raw_image,
-                    .view_cam_depth = view_camera_depth,
-                    .view_cam_detail_normals = view_camera_detail_normal_image,
-                    .view_cam_visbuffer = view_camera_visbuffer,
-                    .meshlet_instances = meshlet_instances.view(),
-                    .mesh_instances = scene->mesh_instances_buffer.view(),
-                    .tlas = scene_main_tlas,
-                })
-                .executes(ray_trace_ambient_occlusion_callback, gpu_context, render_context.get()));
-
-        tg.add_task(daxa::HeadTask<RTAODenoiserH::Info>()
-                .head_views(RTAODenoiserH::Info::Views{
-                    .globals = render_context->tgpu_render_data.view(),
-                    .debug_image = daxa::NullTaskImage,
-                    .depth_history = depth_history.view(),
-                    .normal_history = normal_history.view(),
-                    .rtao_history = rtao_history.view(),
-                    .depth = view_camera_depth,
-                    .normals = view_camera_detail_normal_image,
-                    .rtao_raw = ao_raw_image,
-                    .rtao_image = ao_image,
-                })
-                .executes(rtao_deoinser_callback, gpu_context, render_context.get()));
-        tg.copy_image_to_image({.src_image = ao_image, .dst_image = rtao_history, .name = "save rtao history"});
-    }
 
     // RTGI
     daxa::TaskImageView rtgi_per_pixel_diffuse = daxa::NullTaskImage;
+    daxa::TaskImageView rtgi_per_pixel_specular = daxa::NullTaskImage;
     daxa::TaskImageView rtgi_debug_primary_trace = daxa::NullTaskImage;
     if (render_context->render_data.rtgi_settings.enabled)
     {
@@ -975,20 +1029,19 @@ auto Renderer::create_main_task_graph() -> daxa::TaskGraph
             .render_context = *render_context,
         };
         info.debug_image = debug_image;
-        info.clocks_image = clocks_image;
         info.view_cam_half_res_depth = view_camera_half_res_depth_image;
         info.view_cam_half_res_face_normals = view_camera_half_res_face_normal_image;
-        info.view_cam_half_res_albedo = view_camera_half_res_albedo_image;
+        info.view_cam_half_res_normal_roughness = view_camera_half_res_normal_roughness_image;
+        info.view_cam_half_res_albedo_metalness = view_camera_half_res_albedo_metalness_image;
         info.view_cam_depth = view_camera_depth;
         info.view_cam_face_normals = view_camera_face_normal_image;
         info.view_camera_detail_normal_image = view_camera_detail_normal_image;
-        info.depth_history = depth_history;
         info.meshlet_instances = meshlet_instances;
         info.mesh_instances = scene->mesh_instances_buffer.view();
         info.sky = sky;
         info.sky_transmittance = transmittance.view();
         info.light_mask_volume = light_mask_volume;
-        info.pgi_irradiance = pgi_irradiance;
+        info.pgi_color = pgi_color;
         info.pgi_visibility = pgi_visibility;
         info.pgi_info = pgi_info;
         info.pgi_requests = pgi_requests;
@@ -1001,6 +1054,7 @@ auto Renderer::create_main_task_graph() -> daxa::TaskGraph
 
         auto rtgi_result = tasks_rtgi_main(info);
         rtgi_per_pixel_diffuse = rtgi_result.opaque_diffuse;
+        rtgi_per_pixel_specular = rtgi_result.opaque_specular;
     }
 
     auto selected_mark_image = tg.create_task_image({
@@ -1035,7 +1089,6 @@ auto Renderer::create_main_task_graph() -> daxa::TaskGraph
                     .sky = sky,
                     .sky_ibl = sky_ibl_view,
                     .brdf_lut = brdf_fg_lut,
-                    .exposure = exposure_state.view(),
                     .meshlet_instances = meshlet_instances.view(),
                     .mesh_instances = scene->mesh_instances_buffer.view(),
                     .tlas = scene_main_tlas,
@@ -1054,7 +1107,6 @@ auto Renderer::create_main_task_graph() -> daxa::TaskGraph
                     .pgi_screen_irrdiance = pgi_screen_irrdiance,
                     .depth = view_camera_depth,
                     .debug_image = debug_image,
-                    .clocks_image = clocks_image,
                     .vsm_overdraw_debug = vsm_state.overdraw_debug_image,
                     .transmittance = transmittance.view(),
                     .sky = sky,
@@ -1068,7 +1120,6 @@ auto Renderer::create_main_task_graph() -> daxa::TaskGraph
                     .instantiated_meshlets = meshlet_instances.view(),
                     .meshes = scene->_gpu_mesh_manifest.view(),
                     .combined_transforms = scene->_gpu_entity_combined_transforms.view(),
-                    .exposure = exposure_state.view(),
                     .vsm_clip_projections = vsm_state.clip_projections,
                     .vsm_globals = vsm_state.globals.view(),
                     .vsm_point_lights = vsm_state.vsm_point_lights,
@@ -1078,11 +1129,12 @@ auto Renderer::create_main_task_graph() -> daxa::TaskGraph
                     .spot_lights = scene->_gpu_spot_lights.view(),
                     .mesh_instances = scene->mesh_instances_buffer.view(),
                     .light_mask_volume = light_mask_volume,
-                    .pgi_irradiance = pgi_irradiance,
+                    .pgi_color = pgi_color,
                     .pgi_visibility = pgi_visibility,
                     .pgi_info = pgi_info,
                     .pgi_requests = pgi_requests,
                     .rtgi_per_pixel_diffuse = rtgi_per_pixel_diffuse,
+                    .rtgi_per_pixel_specular = rtgi_per_pixel_specular,
                     .rtgi_debug_primary_trace = rtgi_debug_primary_trace,
                     .tlas = scene_main_tlas,
                 })
@@ -1130,7 +1182,6 @@ auto Renderer::create_main_task_graph() -> daxa::TaskGraph
         tg.add_task(daxa::HeadTask<ComposeCloudsH::Info>()
                 .head_views(ComposeCloudsH::Info::Views{
                     .globals = render_context->tgpu_render_data.view(),
-                    .exposure = exposure_state.view(),
                     .debug_image = debug_image,
                     .clouds_raymarched_result = clouds_raymarch_result,
                     .view_cam_depth = view_camera_depth,
@@ -1139,12 +1190,11 @@ auto Renderer::create_main_task_graph() -> daxa::TaskGraph
                 .executes(compose_clouds_callback, render_context.get()));
     }
 
-    tg.clear_buffer({.buffer = luminance_histogram, .clear_value = 0});
+    tg.clear_buffer({.buffer = luminance_histogram, .offset = offsetof(AutoExposureHistogram, bins), .size = offsetof(AutoExposureHistogram, ev_fast) - offsetof(AutoExposureHistogram, bins), .clear_value = 0});
     tg.add_task(daxa::HeadTask<GenLuminanceHistogramH::Info>()
             .head_views(GenLuminanceHistogramH::Info::Views{
                 .globals = render_context->tgpu_render_data.view(),
                 .histogram = luminance_histogram,
-                .exposure_state = exposure_state.view(),
                 .color_image = color_image,
             })
             .executes(gen_luminance_histogram_callback, render_context.get()));
@@ -1152,7 +1202,7 @@ auto Renderer::create_main_task_graph() -> daxa::TaskGraph
             .head_views(GenLuminanceAverageH::Info::Views{
                 .globals = render_context->tgpu_render_data.view(),
                 .histogram = luminance_histogram,
-                .exposure_state = exposure_state.view(),
+                .exposure_state = exposure_state.current(),
             })
             .executes(gen_luminance_average_callback, render_context.get()));
     daxa::TaskImageView debug_draw_depth = tg.create_task_image({
@@ -1166,9 +1216,8 @@ auto Renderer::create_main_task_graph() -> daxa::TaskGraph
         tg.add_task(daxa::HeadTask<PGIDrawDebugProbesH::Info>()
                 .head_views(PGIDrawDebugProbesH::Info::Views{
                     .globals = render_context->tgpu_render_data.view(),
-                    .exposure = exposure_state.view(),
                     .probe_indirections = pgi_indirections,
-                    .color_image = color_image,
+                    .color_image = debug_image,
                     .depth_image = debug_draw_depth,
                     .probe_color = pgi_state.probe_color_view,
                     .probe_visibility = pgi_state.probe_visibility_view,
@@ -1181,18 +1230,10 @@ auto Renderer::create_main_task_graph() -> daxa::TaskGraph
     tg.add_task(daxa::HeadTask<DebugDrawH::Info>()
             .head_views(DebugDrawH::Info::Views{
                 .globals = render_context->tgpu_render_data.view(),
-                .color_image = color_image,
+                .color_image = debug_image,
                 .depth_image = debug_draw_depth,
             })
             .executes(debug_draw_callback, render_context.get()));
-
-    tg.add_task(daxa::HeadTask<CopyDepthH::Info>()
-            .head_views(CopyDepthH::Info::Views{
-                .depth_src = main_camera_depth,
-                .depth_dst_f32 = depth_history.view(),
-            })
-            .executes(copy_depth_callback, render_context.get()));
-    tg.copy_image_to_image({main_camera_detail_normal_image, normal_history, daxa::QUEUE_MAIN, "copy to normal history"});
 
     tg.add_task(daxa::HeadTask<WriteSwapchainH::Info>()
             .head_views(WriteSwapchainH::Info::Views{
@@ -1214,6 +1255,21 @@ auto Renderer::create_main_task_graph() -> daxa::TaskGraph
         })
         .executes(write_swapchain_debug_callback, render_context.get()));
 #endif
+
+    tg.add_task(daxa::InlineTask::Transfer("screenshot capture")
+            .reads(swapchain_image)
+            .executes(
+                [=, this](daxa::TaskInterface ti)
+                {
+                    if (!this->screenshot_pending) return;
+                    auto const img_id = ti.id(swapchain_image.view());
+                    auto const img_size = ti.info(swapchain_image.view()).value().size;
+                    ti.recorder.copy_image_to_buffer({
+                        .src_image = img_id,
+                        .image_extent = {img_size.x, img_size.y, 1},
+                        .dst_buffer = this->screenshot_readback_buf,
+                    });
+                }));
 
     tg.add_task(daxa::InlineTask{"ImGui Draw"}
             .color_attachment.reads_writes(swapchain_image)
@@ -1244,11 +1300,48 @@ auto Renderer::prepare_frame(
     }
 
     std::vector<PointLight> const & point_lights = scene->_point_lights;
-    std::vector<SpotLight> const & spot_lights = scene->_spot_lights;
     u32 const material_count = s_cast<u32>(scene->_material_manifest.size());
 
+    // Flashlight: appended after the scene's spot lights, following the player camera (not the debug frustum or observer camera).
+    active_spot_lights.assign(scene->_spot_lights.begin(), scene->_spot_lights.end());
+    render_context->flashlight_spot_index = std::nullopt;
+    if (render_context->flashlight.enabled && active_spot_lights.size() < MAX_SPOT_LIGHTS)
+    {
+        auto const & flashlight = render_context->flashlight;
+        u32 const flashlight_index = s_cast<u32>(active_spot_lights.size());
+        // Spot lights shine down their local -z, same as the camera looks down its view space -z.
+        glm::mat4 const transform = glm::translate(glm::mat4(camera_info.inv_view), flashlight.offset);
+        f32vec3 const direction = -f32vec3(transform[2]);
+        // Same candela conversion as gltf spot lights (add_light_from_gltf).
+        constexpr f32 LUMENS_PER_WATT = 683.0f;
+
+        SpotLight const spot_light = {
+            .transform = glm::mat4x3(transform),
+            .color = flashlight.color,
+            .intensity = (flashlight.intensity * glm::pi<f32>()) / LUMENS_PER_WATT,
+            .cutoff = flashlight.range,
+            .inner_cone_angle = std::min(flashlight.inner_cone_angle, flashlight.outer_cone_angle),
+            .outer_cone_angle = flashlight.outer_cone_angle,
+            .spot_light_ptr = gpu_context->device.device_address(scene->_gpu_spot_lights.id()).value() + flashlight_index * sizeof(GPUSpotLight),
+        };
+        active_spot_lights.push_back(spot_light);
+
+        // Uploaded by the "upload flashlight" task instead of a host write, as it changes every frame while older frames may still be in flight.
+        render_context->flashlight_gpu = GPUSpotLight{
+            .transform = std::bit_cast<daxa_f32mat4x3>(spot_light.transform),
+            .position = std::bit_cast<daxa_f32vec3>(spot_light.transform[3]),
+            .direction = std::bit_cast<daxa_f32vec3>(direction),
+            .color = std::bit_cast<daxa_f32vec3>(spot_light.color),
+            .intensity = spot_light.intensity,
+            .cutoff = spot_light.cutoff,
+            .inner_cone_angle = spot_light.inner_cone_angle,
+            .outer_cone_angle = spot_light.outer_cone_angle,
+        };
+        render_context->flashlight_spot_index = flashlight_index;
+    }
+
     render_context->render_data.vsm_settings.point_light_count = s_cast<u32>(point_lights.size());
-    render_context->render_data.vsm_settings.spot_light_count = s_cast<u32>(spot_lights.size());
+    render_context->render_data.vsm_settings.spot_light_count = s_cast<u32>(active_spot_lights.size());
 
     // Calculate frame relevant values.
     daxa_u32vec2 render_target_size = {static_cast<daxa_u32>(window->size.x), static_cast<daxa_u32>(window->size.y)};
@@ -1281,24 +1374,8 @@ auto Renderer::prepare_frame(
         render_context->mesh_instance_counts = scene->cpu_mesh_instance_counts;
 
         /// THIS SHOULD BE DONE SOMEWHERE ELSE!
-        {
-            auto reloaded_result = gpu_context->pipeline_manager.reload_all();
-            if (auto reload_err = daxa::get_if<daxa::PipelineReloadError>(&reloaded_result))
-            {
-                std::cout << "Failed to reload " << reload_err->message << '\n';
-            }
-            if (auto _ = daxa::get_if<daxa::PipelineReloadSuccess>(&reloaded_result))
-            {
-                std::cout << "Successfully reloaded!\n";
-                for (auto [name, pipe] : gpu_context->ray_tracing_pipelines)
-                {
-                    this->gpu_context->device.destroy_buffer(pipe.sbt_buffer);
-                    auto sbt_info = gpu_context->ray_tracing_pipelines[name].pipeline->create_default_sbt();
-                    this->gpu_context->ray_tracing_pipelines[name].sbt = sbt_info.table;
-                    this->gpu_context->ray_tracing_pipelines[name].sbt_buffer = sbt_info.buffer;
-                }
-            }
-        }
+        // Shader hot reload runs in the background (begin_shader_hotload at frame start), joined by
+        // finish_shader_hotload right before the first task graph execute / pipeline use.
 
         CameraInfo real_camera_info = camera_info;
         if (render_context->debug_frustum >= 0)
@@ -1318,12 +1395,17 @@ auto Renderer::prepare_frame(
         render_context->render_data.view_camera_prev_frame = render_context->render_data.view_camera;
         render_context->render_data.view_camera = render_context->render_data.settings.draw_from_observer ? observer_camera_info : real_camera_info;
         render_context->render_data.frame_index = frame_index;
+        // Low 12 bits only, so the float stays small/exact (0..4095). A raw frame_index grows large enough
+        // that its f32 mantissa no longer reaches the fractional bits, clamping off the fractional parts of
+        // downstream random calculations. See trunk_flt_frame_index in globals.inl.
+        render_context->render_data.trunk_flt_frame_index = static_cast<f32>(frame_index & 0xFFFu);
         render_context->render_data.frames_in_flight = MAX_GPU_FRAMES_IN_FLIGHT;
         render_context->render_data.delta_time = delta_time;
         render_context->render_data.total_elapsed_us = total_elapsed_us;
 
         render_context->render_data.cull_data = fill_cull_data(*render_context);
 
+        graphics_quality_apply(render_context->graphics_quality, render_context->render_data);
         pgi_resolve_settings(render_context->prev_pgi_settings, render_context->render_data);
     }
 
@@ -1335,16 +1417,37 @@ auto Renderer::prepare_frame(
 
     if (render_context->render_data.frame_index == 0)
     {
+        finish_shader_hotload();
         pgi_state.recreate_and_clear(render_context->gpu_context->device, render_context->render_data.pgi_settings);
         clear_select_buffers();
     }
 
-    bool const settings_changed = render_context->render_data.settings != render_context->prev_settings;
-    bool const ao_settings_changed = render_context->render_data.ao_settings.mode != render_context->prev_ao_settings.mode;
+    auto const & s  = render_context->render_data.settings;
+    auto const & ps = render_context->prev_settings;
+    bool const settings_changed =
+        s.render_target_size.x           != ps.render_target_size.x           ||
+        s.render_target_size.y           != ps.render_target_size.y           ||
+        s.anti_aliasing_mode             != ps.anti_aliasing_mode             ||
+        s.enable_task_reordering         != ps.enable_task_reordering         ||
+        s.optimize_transient_lifetimes   != ps.optimize_transient_lifetimes   ||
+        s.enable_memory_aliasing         != ps.enable_memory_aliasing         ||
+        s.enable_async_compute           != ps.enable_async_compute           ||
+        s.draw_from_observer             != ps.draw_from_observer             ||
+        s.diffuse_gi                     != ps.diffuse_gi                     ||
+        s.specular_gi                    != ps.specular_gi                    ||
+        s.debug_draw_mode                != ps.debug_draw_mode                ||
+        s.enable_reference_path_trace    != ps.enable_reference_path_trace    ||
+        s.enable_separate_compute_meshlet_culling != ps.enable_separate_compute_meshlet_culling ||
+        s.enable_prefix_sum_work_expansion        != ps.enable_prefix_sum_work_expansion;
     bool const rtgi_settings_changed =
         render_context->render_data.rtgi_settings.enabled != render_context->prev_rtgi_settings.enabled ||
         render_context->render_data.rtgi_settings.pre_blur_enabled != render_context->prev_rtgi_settings.pre_blur_enabled ||
-        render_context->render_data.rtgi_settings.post_blur_enabled != render_context->prev_rtgi_settings.post_blur_enabled;
+        render_context->render_data.rtgi_settings.pre_blur_iterations != render_context->prev_rtgi_settings.pre_blur_iterations ||
+        render_context->render_data.rtgi_settings.post_blur_enabled != render_context->prev_rtgi_settings.post_blur_enabled ||
+        render_context->render_data.rtgi_settings.post_blur_atrous_iterations != render_context->prev_rtgi_settings.post_blur_atrous_iterations ||
+        render_context->render_data.rtgi_settings.use_repacked_ray_dispatch != render_context->prev_rtgi_settings.use_repacked_ray_dispatch ||
+        render_context->render_data.rtgi_settings.pioneer_guiding_enabled != render_context->prev_rtgi_settings.pioneer_guiding_enabled ||
+        render_context->render_data.rtgi_settings.hash_grid_enabled != render_context->prev_rtgi_settings.hash_grid_enabled;
     bool const light_settings_changed = lights_significant_settings_change(render_context->render_data.light_settings, render_context->prev_light_settings);
     bool const pgi_settings_changed = pgi_significant_settings_change(render_context->prev_pgi_settings, render_context->render_data.pgi_settings);
     bool const sky_settings_changed = render_context->render_data.sky_settings != render_context->prev_sky_settings;
@@ -1356,8 +1459,11 @@ auto Renderer::prepare_frame(
     {
         pgi_state.recreate_and_clear(render_context->gpu_context->device, render_context->render_data.pgi_settings);
     }
-    if (settings_changed || sky_res_changed_flags.sky_changed || vsm_settings_changed || pgi_settings_changed || light_settings_changed || ao_settings_changed || rtgi_settings_changed || volumetrics_settings_changed)
+    // The ray atlas of the probe trace changes size with the rays per probe (rebuild the graph, the probes keep their data).
+    bool const pgi_ray_atlas_changed = render_context->prev_pgi_settings.probe_ray_rows != render_context->render_data.pgi_settings.probe_ray_rows;
+    if (settings_changed || sky_res_changed_flags.sky_changed || vsm_settings_changed || pgi_settings_changed || pgi_ray_atlas_changed || light_settings_changed || rtgi_settings_changed || volumetrics_settings_changed)
     {
+        finish_shader_hotload();
         this->gpu_context->device.wait_idle();
         this->gpu_context->device.collect_garbage();
         gpu_context->swapchain.set_present_mode(render_context->render_data.settings.enable_vsync ? daxa::PresentMode::FIFO : daxa::PresentMode::IMMEDIATE);
@@ -1381,10 +1487,97 @@ auto Renderer::prepare_frame(
         render_context->render_data.readback = gpu_context->device.buffer_device_address(general_readback_buffer).value() + sizeof(ReadbackValues) * index;
         render_context->general_readback = render_context->gpu_context->device.buffer_host_address_as<ReadbackValues>(general_readback_buffer).value()[index];
         render_context->gpu_context->device.buffer_host_address_as<ReadbackValues>(general_readback_buffer).value()[index] = {}; // clear for next frame
+
+        gpu_context->shader_debug_context.tape[render_context->render_data.frame_index & (SHADER_DEBUG_TAPE_SIZE - 1)] = render_context->general_readback.debug_value;
+
+        auto & tape_smoothed = gpu_context->shader_debug_context.tape_smoothed;
+        f32vec4 new_value = std::bit_cast<f32vec4>(render_context->general_readback.debug_value);
+        f32vec4 const prev_smoothed = std::bit_cast<f32vec4>(tape_smoothed);
+        for (i32 i = 0; i < 4; ++i)
+        {
+            if (std::isnan(new_value[i]))
+            {
+                new_value[i] = prev_smoothed[i];
+            }
+        }
+        tape_smoothed = std::bit_cast<daxa_f32vec4>(prev_smoothed * (63.0f / 64.0f) + new_value * (1.0f / 64.0f));
+    }
+
+    // Auto lod bias, driven by the visbuffer pipeline buffer usage.
+    // Above the soft limit (visbuffer_usage_soft_limit) the bias slowly rises until usage settles below it again.
+    // Above 100% the bias rises sharply once, then waits for the readback latency before it may spike again.
+    // Below the hysteresis limit it slowly descends, so lods do not flicker back into overflow.
+    {
+        constexpr f32 RISE_PER_SECOND = 0.5f;
+        constexpr f32 DESCEND_PER_SECOND = 0.5f;
+        constexpr f32 SPIKE_STEP = 1.5f;
+        // A bias change shows up in the readback MAX_GPU_FRAMES_IN_FLIGHT frames later.
+        constexpr u32 SPIKE_COOLDOWN_FRAMES = MAX_GPU_FRAMES_IN_FLIGHT + 1;
+
+        auto const & rb = render_context->general_readback;
+        auto const usage = [](u32 value, u32 max_value) { return static_cast<f32>(value) / static_cast<f32>(max_value); };
+        f32 const max_usage = std::max({
+            usage(rb.first_pass_mesh_count_post_cull[0] + rb.first_pass_mesh_count_post_cull[1], MAX_MESH_INSTANCES),
+            usage(rb.second_pass_mesh_count_post_cull[0] + rb.second_pass_mesh_count_post_cull[1], MAX_MESH_INSTANCES),
+            usage(rb.first_pass_meshlet_count_pre_cull[0] + rb.first_pass_meshlet_count_pre_cull[1], WORK_EXPANSION_PO2_MAX_TOTAL_EXPANDED_THREADS),
+            usage(rb.second_pass_meshlet_count_pre_cull[0] + rb.second_pass_meshlet_count_pre_cull[1], WORK_EXPANSION_PO2_MAX_TOTAL_EXPANDED_THREADS),
+            usage(rb.first_pass_meshlet_count_post_cull + rb.second_pass_meshlet_count_post_cull, MAX_MESHLET_INSTANCES),
+        });
+        render_context->lod_bias_prev_max_usage = render_context->lod_bias_max_usage;
+        render_context->lod_bias_max_usage = max_usage;
+
+        auto & settings = render_context->render_data.settings;
+        f32 const soft_limit = settings.visbuffer_usage_soft_limit;
+        // Hysteresis gap below the soft limit, so the bias does not oscillate around it.
+        f32 const descend_limit = std::max(0.0f, soft_limit - 0.1f);
+        auto & state = render_context->lod_bias_state;
+        auto & cooldown = render_context->lod_bias_spike_cooldown;
+        cooldown = cooldown > 0 ? cooldown - 1 : 0;
+        if (settings.enable_auto_lod_bias)
+        {
+            using LodBiasState = RenderContext::LodBiasState;
+            if (max_usage > 1.0f && cooldown == 0)
+            {
+                settings.lod_bias += SPIKE_STEP;
+                cooldown = SPIKE_COOLDOWN_FRAMES;
+                state = LodBiasState::SPIKE;
+            }
+            else if (cooldown > 0 && state == LodBiasState::SPIKE)
+            {
+                // Hold the spike until its effect is visible in the readback.
+            }
+            else if (max_usage > soft_limit)
+            {
+                // Usage still falling from an earlier raise: hold instead of overshooting due to readback latency.
+                if (max_usage < render_context->lod_bias_prev_max_usage)
+                {
+                    state = LodBiasState::DECREASING;
+                }
+                else
+                {
+                    settings.lod_bias += RISE_PER_SECOND * delta_time;
+                    state = LodBiasState::RISING;
+                }
+            }
+            else
+            {
+                if (max_usage < descend_limit)
+                {
+                    settings.lod_bias -= DESCEND_PER_SECOND * delta_time;
+                }
+                state = LodBiasState::IDLE;
+            }
+            settings.lod_bias = std::clamp(settings.lod_bias, 0.0f, RenderContext::AUTO_LOD_BIAS_MAX);
+        }
+        else
+        {
+            state = RenderContext::LodBiasState::IDLE;
+        }
     }
 
     if (sky_settings_changed)
     {
+        finish_shader_hotload();
         // Potentially wastefull, ideally we want to only recreate the resource that changed the name
         if (sky_res_changed_flags.multiscattering_changed || sky_res_changed_flags.transmittance_changed)
         {
@@ -1410,7 +1603,6 @@ auto Renderer::prepare_frame(
     render_context->prev_sky_settings = render_context->render_data.sky_settings;
     render_context->prev_vsm_settings = render_context->render_data.vsm_settings;
     render_context->prev_light_settings = render_context->render_data.light_settings;
-    render_context->prev_ao_settings = render_context->render_data.ao_settings;
     render_context->prev_rtgi_settings = render_context->render_data.rtgi_settings;
     render_context->prev_volumetric_settings = render_context->render_data.volumetric_settings;
 
@@ -1451,9 +1643,9 @@ auto Renderer::prepare_frame(
         vsm_state.clip_projections_cpu.at(clip).page_offset.y = vsm_state.clip_projections_cpu.at(clip).page_offset.y % VSM_DIRECTIONAL_PAGE_TABLE_RESOLUTION;
     }
     vsm_state.globals_cpu.clip_0_texel_world_size = (2.0f * render_context->render_data.vsm_settings.clip_0_frustum_scale) / VSM_DIRECTIONAL_TEXTURE_RESOLUTION;
-    vsm_state.update_vsm_lights(point_lights, spot_lights);
+    vsm_state.update_vsm_lights(point_lights, active_spot_lights);
 
-    lights_resolve_settings(render_context->render_data);
+    lights_resolve_settings(render_context->render_data, render_context->flashlight_spot_index);
 
     if (render_context->visualize_point_frustum)
     {
@@ -1483,7 +1675,7 @@ auto Renderer::prepare_frame(
 
     if (render_context->visualize_clouds_bounds)
     {
-        for(u32 cloud_volume = 0; cloud_volume < scene->current_frame_cloud_volume_instances.instances.size(); ++cloud_volume)
+        for (u32 cloud_volume = 0; cloud_volume < scene->current_frame_cloud_volume_instances.instances.size(); ++cloud_volume)
         {
             auto const & volume = scene->current_frame_cloud_volume_instances.instances.at(cloud_volume);
             auto const bottom_left_corner = mat_4x3_to_4x4(std::bit_cast<f32mat4x3>(volume.transform)) * f32vec4(0.0f, 0.0f, 0.0f, 1.0f);
@@ -1550,7 +1742,7 @@ auto Renderer::prepare_frame(
         }
         for (u32 i = range[0]; i < range[1]; ++i)
         {
-            SpotLight const & light = spot_lights.at(i);
+            SpotLight const & light = active_spot_lights.at(i);
 
             glm::mat4 transform4 = glm::mat4(
                 glm::vec4(light.transform[0], 0.0f),
@@ -1577,8 +1769,6 @@ auto Renderer::prepare_frame(
             });
         }
     }
-
-    gpu_context->shader_debug_context.update(gpu_context->device, render_target_size, window->size, render_context->render_data.frame_index);
 
     return true;
 }

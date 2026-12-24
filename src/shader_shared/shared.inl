@@ -181,6 +181,7 @@ struct VSMSettings
 DAXA_DECL_BUFFER_PTR_ALIGN(VSMSettings, 4);
 
 #define DEBUG_DRAW_MODE_NONE 0
+// Geometry / visbuffer
 #define DEBUG_DRAW_MODE_OVERDRAW 1
 #define DEBUG_DRAW_MODE_TRIANGLE_CONNECTIVITY 2
 #define DEBUG_DRAW_MODE_TRIANGLE_ID 3
@@ -189,34 +190,76 @@ DAXA_DECL_BUFFER_PTR_ALIGN(VSMSettings, 4);
 #define DEBUG_DRAW_MODE_MESH_GROUP_ID 6
 #define DEBUG_DRAW_MODE_ENTITY_ID 7
 #define DEBUG_DRAW_MODE_MESH_LOD 8
-#define DEBUG_DRAW_MODE_VSM_OVERDRAW 9
-#define DEBUG_DRAW_MODE_VSM_CLIP_LEVEL 10
-#define DEBUG_DRAW_MODE_VSM_SPOT_LEVEL 11
-#define DEBUG_DRAW_MODE_VSM_POINT_LEVEL 12
-#define DEBUG_DRAW_MODE_DEPTH 13
-#define DEBUG_DRAW_MODE_ALBEDO 14
-#define DEBUG_DRAW_MODE_UV 15
-#define DEBUG_DRAW_MODE_FACE_NORMAL 16
-#define DEBUG_DRAW_MODE_SMOOTH_NORMAL 17
-#define DEBUG_DRAW_MODE_MAPPED_NORMAL 18
-#define DEBUG_DRAW_MODE_FACE_TANGENT 19
-#define DEBUG_DRAW_MODE_SMOOTH_TANGENT 20
-#define DEBUG_DRAW_MODE_DIRECT_DIFFUSE 21
-#define DEBUG_DRAW_MODE_INDIRECT_DIFFUSE 22
-#define DEBUG_DRAW_MODE_INDIRECT_DIFFUSE_AO 23
-#define DEBUG_DRAW_MODE_AO 24
+#define DEBUG_DRAW_MODE_DEPTH 9
+// Surface (material inputs)
+#define DEBUG_DRAW_MODE_ALBEDO 10
+#define DEBUG_DRAW_MODE_ROUGHNESS 11
+#define DEBUG_DRAW_MODE_METALNESS 12
+#define DEBUG_DRAW_MODE_UV 13
+#define DEBUG_DRAW_MODE_FACE_NORMAL 14
+#define DEBUG_DRAW_MODE_SMOOTH_NORMAL 15
+#define DEBUG_DRAW_MODE_MAPPED_NORMAL 16
+#define DEBUG_DRAW_MODE_FACE_TANGENT 17
+#define DEBUG_DRAW_MODE_SMOOTH_TANGENT 18
+// Lighting (shade opaque composition)
+#define DEBUG_DRAW_MODE_DIRECT_DIFFUSE 19
+#define DEBUG_DRAW_MODE_DIRECT_SPECULAR 20
+#define DEBUG_DRAW_MODE_INDIRECT_DIFFUSE 21
+#define DEBUG_DRAW_MODE_INDIRECT_DIFFUSE_AO 22
+#define DEBUG_DRAW_MODE_AO 23
+#define DEBUG_DRAW_MODE_INDIRECT_SPECULAR 24
 #define DEBUG_DRAW_MODE_ALL_DIFFUSE 25
-#define DEBUG_DRAW_MODE_SHADE_OPAQUE_CLOCKS 26
-#define DEBUG_DRAW_MODE_PGI_EVAL_CLOCKS 27
-#define DEBUG_DRAW_MODE_RTAO_TRACE_CLOCKS 28
-#define DEBUG_DRAW_MODE_PGI_CASCADE_SMOOTH 29
-#define DEBUG_DRAW_MODE_PGI_CASCADE_ABSOLUTE 30
-#define DEBUG_DRAW_MODE_PGI_LOW_QUALITY_SAMPLING 31
-#define DEBUG_DRAW_MODE_PGI_IRRADIANCE 32
-#define DEBUG_DRAW_MODE_PGI_RADIANCE 33
-#define DEBUG_DRAW_MODE_LIGHT_MASK_VOLUME 34
-#define DEBUG_DRAW_MODE_RTGI_TRACE_CLOCKS 35
-#define DEBUG_DRAW_MODE_RTGI_DEBUG_PRIMARY_TRACE 36
+#define DEBUG_DRAW_MODE_ALL_SPECULAR 26
+#define DEBUG_DRAW_MODE_ALL_LIGHTING 27
+#define DEBUG_DRAW_MODE_SHADE_OPAQUE_CLOCKS 28
+#define DEBUG_DRAW_MODE_LIGHT_MASK_VOLUME 29
+// VSM
+#define DEBUG_DRAW_MODE_VSM_OVERDRAW 30
+#define DEBUG_DRAW_MODE_VSM_CLIP_LEVEL 31
+#define DEBUG_DRAW_MODE_VSM_SPOT_LEVEL 32
+#define DEBUG_DRAW_MODE_VSM_POINT_LEVEL 33
+// PGI
+#define DEBUG_DRAW_MODE_PGI_EVAL_CLOCKS 34
+#define DEBUG_DRAW_MODE_PGI_CASCADE_SMOOTH 35
+#define DEBUG_DRAW_MODE_PGI_CASCADE_ABSOLUTE 36
+#define DEBUG_DRAW_MODE_PGI_LOW_QUALITY_SAMPLING 37
+#define DEBUG_DRAW_MODE_PGI_IRRADIANCE 38
+#define DEBUG_DRAW_MODE_PGI_RADIANCE 39
+#define DEBUG_DRAW_MODE_PGI_REFLECTIONS 40
+// ---- RTGI, in pipeline order.
+// Trace
+#define DEBUG_DRAW_MODE_RTGI_DEBUG_PRIMARY_TRACE 41
+#define DEBUG_DRAW_MODE_RTGI_TRACE_CLOCKS 42
+// Ray budget (distribute pass)
+#define DEBUG_DRAW_MODE_RTGI_RAYS_SHOT 43
+#define DEBUG_DRAW_MODE_RTGI_RAYS_PER_TILE 44
+// Pioneer guide
+// Guide direction of the first ray traced per pixel (written by the trace; black = unguided)
+#define DEBUG_DRAW_MODE_RTGI_GUIDE_DIRECTION 45
+// Pioneer-resolution guide pick (pioneer_guide_hit_y) as a direction from each cell's reference pixel (blocky)
+#define DEBUG_DRAW_MODE_RTGI_GUIDE_LOW_RES_DIRECTION 46
+// Pre-filter: ray length guide (AO from ray shortness) and perceptual mean
+#define DEBUG_DRAW_MODE_RTGI_DIFFUSE_AO_GUIDE 47
+#define DEBUG_DRAW_MODE_RTGI_DIFFUSE_PERCEPTUAL_MEAN 48
+// Temporal accumulation
+#define DEBUG_DRAW_MODE_RTGI_DIFFUSE_AO_GUIDE_TEMPORAL 49
+#define DEBUG_DRAW_MODE_RTGI_DIFFUSE_PERCEPTUAL_MEAN_TEMPORAL 50
+#define DEBUG_DRAW_MODE_RTGI_DIFFUSE_SAMPLE_COUNT 51
+#define DEBUG_DRAW_MODE_RTGI_DIFFUSE_TEMPORAL_REACTIVITY 52
+// Hash grid (full res, rtgi_hash_grid.hlsl entry_hash_grid_debug)
+#define DEBUG_DRAW_MODE_RTGI_HASH_GRID_CELLS 53
+#define DEBUG_DRAW_MODE_RTGI_HASH_GRID_RADIANCE 54
+#define DEBUG_DRAW_MODE_RTGI_HASH_GRID_SAMPLE_COUNT 55
+#define DEBUG_DRAW_MODE_RTGI_HASH_GRID_RADIANCE_JITTERED 56
+#define DEBUG_DRAW_MODE_COUNT 57
+
+// Global illumination per signal, derived from the graphics quality (graphics_quality_apply).
+#define GI_DIFFUSE_FLAT 0       // sky ambient
+#define GI_DIFFUSE_PROBES 1     // PGI
+#define GI_DIFFUSE_RAYTRACED 2  // RTGI
+#define GI_SPECULAR_OFF 0       // no indirect specular
+#define GI_SPECULAR_FLAT 1      // sky ambient
+#define GI_SPECULAR_PROBES 2    // PGI radiance
 
 struct Settings
 {
@@ -233,7 +276,12 @@ struct Settings
     daxa_i32 anti_aliasing_mode;
     daxa_i32 debug_draw_mode;
     daxa_f32 debug_visualization_scale;
+    // Debug tile draw opacity: 0 = alpha 1 (max blend with normal image), 1 = alpha 2 (full debug).
+    daxa_f32 debug_visualization_blend;
+    // Tile slot for write_debug_image. -1 = full screen, >= 0 = specific tile index.
+    daxa_i32 debug_visualization_tile;
     daxa_i32 debug_material_quality;
+    daxa_i32 enable_emissives;         // when 0, emissive material contribution is dropped everywhere
     daxa_b32 enable_mesh_cull;
     daxa_b32 enable_meshlet_cull;
     daxa_b32 enable_triangle_cull;
@@ -241,11 +289,20 @@ struct Settings
     daxa_b32 enable_prefix_sum_work_expansion;
     daxa_i32 lod_override;
     daxa_f32 lod_acceptable_pixel_error;
+    // When set, the renderer drives lod_bias from the visbuffer pipeline buffer usage readback.
+    daxa_b32 enable_auto_lod_bias;
+    // log2 scale on lod_acceptable_pixel_error (effective error = lod_acceptable_pixel_error * 2^lod_bias).
+    daxa_f32 lod_bias;
+    // Relative visbuffer mesh/meshlet buffer usage above which the auto lod bias rises.
+    daxa_f32 visbuffer_usage_soft_limit;
     daxa_i32 enable_async_compute;
     daxa_i32 enable_memory_aliasing;
     daxa_i32 enable_task_reordering;
     daxa_i32 enable_vsync;
     daxa_i32 optimize_transient_lifetimes;
+    // Derived from the graphics quality (graphics_quality_apply): GI_DIFFUSE_* / GI_SPECULAR_*.
+    daxa_i32 diffuse_gi;
+    daxa_i32 specular_gi;
 #if defined(__cplusplus)
     auto operator==(Settings const & other) const -> bool
     {
@@ -268,7 +325,10 @@ struct Settings
           anti_aliasing_mode{AA_MODE_NONE},
           debug_draw_mode{0},
           debug_visualization_scale{0.1f},
+          debug_visualization_blend{1.0f},
+          debug_visualization_tile{-1},
           debug_material_quality{0},
+          enable_emissives{1},
           enable_mesh_cull{1},
           enable_meshlet_cull{1},
           enable_triangle_cull{1},
@@ -276,10 +336,13 @@ struct Settings
           enable_prefix_sum_work_expansion{0},
           lod_override{ -1 },
           lod_acceptable_pixel_error{ 2.0f },
+          enable_auto_lod_bias{ 1 },
+          lod_bias{ 0.0f },
+          visbuffer_usage_soft_limit{ 0.8f },
           enable_async_compute{ 1 },
           enable_memory_aliasing{ 1 },
           enable_task_reordering{ 1 },
-          enable_vsync{ 1 },
+          enable_vsync{ 0 },
           optimize_transient_lifetimes{ 1 }
 
     {
@@ -300,9 +363,12 @@ struct PostprocessSettings
     daxa_f32 inv_luminance_log2_range;
     daxa_f32 auto_exposure_histogram_clip_lo;
     daxa_f32 auto_exposure_histogram_clip_hi;
+    // Darkest adaptation: dark scenes are brightened 1:1 up to ~this EV (soft knee at 3/4 of the way from the curve
+    // center), beyond it the applied EV saturates here (eval_exposure_compensation_curve_ev).
+    daxa_f32 auto_exposure_dark_limit_ev;
 #if defined(__cplusplus)
     PostprocessSettings()
-        : min_luminance_log2{std::log2(1.0f / 4096.0f)},
+        : min_luminance_log2{std::log2(1.0f / 65536.0f)},
           max_luminance_log2{std::log2(4096.0f)},
           luminance_adaption_tau{1.0f},
           exposure_bias{0.25f},
@@ -311,7 +377,8 @@ struct PostprocessSettings
           luminance_log2_range{max_luminance_log2 - min_luminance_log2},
           inv_luminance_log2_range{1.0f / (max_luminance_log2 - min_luminance_log2)},
           auto_exposure_histogram_clip_lo{0.6f},
-          auto_exposure_histogram_clip_hi{0.95f}
+          auto_exposure_histogram_clip_hi{0.95f},
+          auto_exposure_dark_limit_ev{10.0f}
     {
     }
 #endif

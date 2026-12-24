@@ -243,7 +243,7 @@ namespace tido
             }
         } // namespace
 
-        void draw_sky_settings_panel(RenderContext & render_context)
+        void draw_sky_settings_panel(RenderContext & render_context, ApplicationState & app_state)
         {
             auto & sky = render_context.render_data.sky_settings;
 
@@ -313,6 +313,27 @@ namespace tido
                     std::sin(glm::radians(angle_x_deg)) * std::sin(glm::radians(angle_y_deg)),
                     std::cos(glm::radians(angle_y_deg)),
                 };
+
+                // Rotation only programmed move (stepped by Application::update, like the camera move).
+                ImGui::SeparatorText("Programmed Move");
+                auto & sun_move = app_state.sun_move;
+                programmed_move_ui("sun_move", sun_move, ProgrammedMovePose{.yaw = angle_x_deg, .pitch = angle_y_deg}, true);
+                if (!sun_move.active && !sun_move.return_pending)
+                {
+                    if (ImGui::Button("Programmed Move Once##sun"))
+                    {
+                        programmed_move_begin(sun_move, ProgrammedMovePose{.yaw = angle_x_deg, .pitch = angle_y_deg});
+                    }
+                }
+                else
+                {
+                    if (ImGui::Button("Stop##sun_move"))
+                    {
+                        programmed_move_cancel(sun_move);
+                    }
+                    ImGui::SameLine();
+                    ImGui::Text("moving... %.2fs left", sun_move.time_remaining);
+                }
                 ImGui::Unindent(8);
             }
 

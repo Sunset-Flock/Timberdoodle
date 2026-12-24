@@ -3,8 +3,61 @@
 #include "json_utils/sky_settings.hpp"
 #include <fmt/core.h>
 #include <fmt/format.h>
+#include <nlohmann/json.hpp>
 
 #include <intrin.h>
+#include <png.h>
+#include <chrono>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
+
+static void save_screenshot_png(std::filesystem::path const & path, u8 const * bgra_data, u32 width, u32 height)
+{
+    std::filesystem::create_directories(path.parent_path());
+
+    FILE * fp = nullptr;
+    fopen_s(&fp, path.string().c_str(), "wb");
+    if (!fp) { fmt::print("[Screenshot] Failed to open file: {}\n", path.string()); return; }
+
+    png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
+    if (!png) { fclose(fp); return; }
+    png_infop info = png_create_info_struct(png);
+    if (!info) { png_destroy_write_struct(&png, nullptr); fclose(fp); return; }
+    if (setjmp(png_jmpbuf(png))) { png_destroy_write_struct(&png, &info); fclose(fp); return; }
+
+    png_init_io(png, fp);
+    png_set_IHDR(png, info, width, height, 8, PNG_COLOR_TYPE_RGB, PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
+    png_write_info(png, info);
+
+    // swapchain is B8G8R8A8 — write as RGB swapping B and R, dropping A
+    std::vector<u8> row(width * 3u);
+    for (u32 y = 0; y < height; ++y)
+    {
+        u8 const * src = bgra_data + y * width * 4u;
+        for (u32 x = 0; x < width; ++x)
+        {
+            row[x * 3 + 0] = src[x * 4 + 2]; // R ← B
+            row[x * 3 + 1] = src[x * 4 + 1]; // G
+            row[x * 3 + 2] = src[x * 4 + 0]; // B ← R
+        }
+        png_write_row(png, row.data());
+    }
+
+    png_write_end(png, nullptr);
+    png_destroy_write_struct(&png, &info);
+    fclose(fp);
+    fmt::print("[Screenshot] Saved to: {}\n", path.string());
+}
+
+struct ScreenshotWriteTask : Task
+{
+    std::filesystem::path path = {};
+    std::vector<u8> pixels = {};
+    u32 width = {};
+    u32 height = {};
+    void callback(u32, u32) override { save_screenshot_png(path, pixels.data(), width, height); }
+};
 
 // Blue noise holds raw sample values, never colour, so it loads linear.
 auto load_stbn(daxa::Device & device, std::filesystem::path const & layer_zero_path) -> daxa::ImageId
@@ -96,10 +149,10 @@ static void compose_cloud_volume(Scene & scene, ManifestRange const & images)
         material_index, images.base, images.base + images.count - 1));
 }
 
-Application::Application()
+Application::Application(i32vec2 window_size)
 {
     _threadpool = std::make_unique<ThreadPool>(6);
-    _window = std::make_unique<Window>(1024, 1024, "Timberdoodle");
+    _window = std::make_unique<Window>(window_size.x, window_size.y, "Timberdoodle");
     _gpu_context = std::make_unique<GPUContext>(*_window);
     // The Scene has to exist first: the Importer publishes the editor's stand-in images into it before its
     // constructor returns.
@@ -127,23 +180,8 @@ Application::Application()
 
     app_state.cloud_source_index = _importer->request_import(DEFAULT_CLOUD_VOLUME_PATH, cloud_volume_recipes());
 
-    struct CompPipelinesTask : Task
-    {
-        Renderer * renderer = {};
-        CompPipelinesTask(Renderer * renderer)
-            : renderer{renderer} { chunk_count = 1; }
-
-        virtual void callback([[maybe_unused]]u32 chunk_index, [[maybe_unused]]u32 thread_index) override
-        {
-            // TODO: hook up parameters.
-            renderer->compile_pipelines();
-        }
-    };
-
-    auto comp_pipelines_task = std::make_shared<CompPipelinesTask>(_renderer.get());
-
-    _threadpool->async_dispatch(comp_pipelines_task);
-    _threadpool->block_on(comp_pipelines_task);
+    // compile_pipelines internally fans out per-pipeline work across the thread pool.
+    _renderer->compile_pipelines(*_threadpool);
 
     app_state.last_time_point = app_state.startup_time_point = std::chrono::steady_clock::now();
     _renderer->render_context->render_times.enable_render_times = true;
@@ -151,15 +189,190 @@ Application::Application()
 
 using FpMicroSeconds = std::chrono::duration<float, std::chrono::microseconds::period>;
 
-void Application::load_scene(std::filesystem::path const & path)
+auto Application::load_scene(std::filesystem::path const & path) -> bool
 {
-    _importer->request_import(path);
+    return _importer->request_import(path).has_value();
+}
+
+void Application::set_camera(f32vec3 position, f32 yaw, f32 pitch)
+{
+    // CameraController::process_input rebuilds the forward vector from yaw/pitch every frame.
+    app_state.camera_controller.position = position;
+    app_state.camera_controller.yaw = yaw;
+    app_state.camera_controller.pitch = std::clamp(pitch, -85.0f, 85.0f);
+    app_state.observer_camera_controller = app_state.camera_controller;
+}
+
+void Application::set_debug_draw_mode(i32 mode)
+{
+    _ui_engine->debug_visualization_index = mode;
+}
+
+void Application::set_upward_gloss(f32 gloss)
+{
+    _renderer->render_context->render_data.rtgi_settings.specular_upward_gloss = gloss;
+}
+
+void Application::set_flashlight_enabled(bool enabled)
+{
+    _renderer->render_context->flashlight.enabled = enabled;
+}
+
+void Application::start_perf_test(PerfTestInfo const & info)
+{
+    _perf_test = info;
+    fmt::print("[PerfTest] \"{}\": loading scene {}\n", _perf_test.name, _perf_test.scene_path.string());
+    if (!load_scene(_perf_test.scene_path))
+    {
+        fmt::print("[PerfTest] ERROR: failed to load scene {}\n", _perf_test.scene_path.string());
+        _exit_code = 1;
+        app_state.keep_running = false;
+        return;
+    }
+    if (!_perf_test.views.empty())
+    {
+        auto const & view = _perf_test.views[0];
+        set_camera(view.position, view.yaw, view.pitch);
+    }
+    _perf_test_phase = PerfTestPhase::LOADING;
+    _perf_test_frame_counter = 0;
+    _perf_test_view_index = 0;
+}
+
+auto Application::scene_settled() -> bool
+{
+    return _threadpool->pending_chunk_count() == 0 && _importer->is_idle() && _scene_runtime->is_idle();
+}
+
+void Application::update_perf_test()
+{
+    switch (_perf_test_phase)
+    {
+        case PerfTestPhase::NONE: break;
+        case PerfTestPhase::LOADING:
+        {
+            if (_importer->any_parse_failed())
+            {
+                fmt::print("[PerfTest] ERROR: failed to parse an imported source, scene {}\n", _perf_test.scene_path.string());
+                _exit_code = 1;
+                _perf_test_phase = PerfTestPhase::NONE;
+                app_state.keep_running = false;
+                break;
+            }
+            bool const settled = scene_settled();
+            _perf_test_frame_counter = settled ? _perf_test_frame_counter + 1 : 0;
+            if (_perf_test_frame_counter >= PERF_TEST_SETTLE_FRAMES)
+            {
+                fmt::print("[PerfTest] Scene loaded (frame {}), rendering {} frames\n", app_state.frame_index, _perf_test.wait_frames);
+                _perf_test_phase = PerfTestPhase::WARMUP;
+                _perf_test_frame_counter = 0;
+            }
+            break;
+        }
+        case PerfTestPhase::WARMUP:
+        {
+            _perf_test_frame_counter += 1;
+            if (_perf_test_frame_counter >= _perf_test.wait_frames)
+            {
+                std::string const prefix = _perf_test.views.size() > 1
+                    ? fmt::format("{}_view{}", _perf_test.name, _perf_test_view_index)
+                    : _perf_test.name;
+                std::filesystem::create_directories(_perf_test.output_dir);
+                write_perf_test_timings(_perf_test.output_dir / (prefix + "_timings.json"));
+                app_state.screenshot_path_override = _perf_test.output_dir / (prefix + "_screenshot.png");
+                app_state.request_screenshot = true;
+                _perf_test_phase = PerfTestPhase::WRITING_SCREENSHOT;
+            }
+            break;
+        }
+        case PerfTestPhase::WRITING_SCREENSHOT:
+        {
+            if (_perf_test_screenshot_task && _perf_test_screenshot_task->not_finished == 0)
+            {
+                _perf_test_screenshot_task = {};
+                _perf_test_view_index += 1;
+                if (_perf_test_view_index < _perf_test.views.size())
+                {
+                    auto const & view = _perf_test.views[_perf_test_view_index];
+                    set_camera(view.position, view.yaw, view.pitch);
+                    fmt::print("[PerfTest] View {}: rendering {} frames\n", _perf_test_view_index, _perf_test.wait_frames);
+                    _perf_test_phase = PerfTestPhase::WARMUP;
+                    _perf_test_frame_counter = 0;
+                }
+                else
+                {
+                    fmt::print("[PerfTest] Done\n");
+                    app_state.keep_running = false;
+                }
+            }
+            break;
+        }
+    }
+}
+
+void Application::write_perf_test_timings(std::filesystem::path const & path)
+{
+    nlohmann::json json = perf_test_result_json();
+    json["name"] = _perf_test.name;
+    json["scene"] = _perf_test.scene_path.string();
+    json["wait_frames"] = _perf_test.wait_frames;
+    auto file = std::ofstream(path);
+    file << json.dump(4);
+    fmt::print("[PerfTest] Timings written to: {}\n", path.string());
+}
+
+auto Application::perf_test_result_json() -> nlohmann::json
+{
+    // Render times are stored in nanoseconds; written out in microseconds.
+    auto & times = _renderer->render_context->render_times;
+    auto const & cam = app_state.camera_controller;
+    nlohmann::json json = {};
+    json["camera"] = {
+        {"position", {cam.position.x, cam.position.y, cam.position.z}},
+        {"yaw", cam.yaw},
+        {"pitch", cam.pitch},
+    };
+    json["resolution"] = {_window->size.x, _window->size.y};
+    json["frame_index"] = app_state.frame_index;
+    json["unit"] = "us";
+    // Last frame's shader debug tape value (globals.readback.debug_value), e.g. a debug-draw probe.
+    auto const debug_value = _renderer->render_context->general_readback.debug_value;
+    json["debug_value"] = {debug_value.x, debug_value.y, debug_value.z, debug_value.w};
+    json["groups"] = nlohmann::json::array();
+    for (u32 group_i = 0; group_i < RenderTimes::GROUP_COUNT; ++group_i)
+    {
+        nlohmann::json group = {};
+        group["name"] = std::string(RenderTimes::group_name(group_i));
+        group["smooth"] = times.smooth_group_times[group_i] * 0.001;
+        group["smooth_std_dev"] = std::sqrt(times.smooth_group_variances[group_i]) * 0.001;
+        group["timers"] = nlohmann::json::array();
+        u32 const first_flat_index = RenderTimes::group_first_flat_index(group_i);
+        for (u32 timer_i = 0; timer_i < RenderTimes::GROUP_SIZES[group_i]; ++timer_i)
+        {
+            u32 const flat_index = first_flat_index + timer_i;
+            if (times.smooth_times[flat_index] == 0.0 && times.current_times[flat_index] == 0.0)
+            {
+                continue; // Pass did not run.
+            }
+            group["timers"].push_back({
+                {"name", std::string(RenderTimes::in_group_timing_name(group_i, timer_i))},
+                {"smooth", times.smooth_times[flat_index] * 0.001},
+                {"smooth_std_dev", std::sqrt(times.smooth_variances[flat_index]) * 0.001},
+                {"last", times.current_times[flat_index] * 0.001},
+            });
+        }
+        json["groups"].push_back(std::move(group));
+    }
+    return json;
 }
 
 auto Application::run() -> i32
 {
     while (app_state.keep_running)
     {
+        // Shader hot reload check/recompile overlaps windowing, app update and renderer prepare; joined before
+        // the first task graph executes (prepare_frame or below).
+        _renderer->begin_shader_hotload();
         auto new_time_point = std::chrono::steady_clock::now();
         app_state.delta_time = std::chrono::duration_cast<FpMicroSeconds>(new_time_point - app_state.last_time_point).count() / 1'000'000.0f;
         app_state.last_time_point = new_time_point;
@@ -208,20 +421,106 @@ auto Application::run() -> i32
                 auto end_time_taken_cpu_renderer_prepare = std::chrono::steady_clock::now();
                 app_state.time_taken_cpu_renderer_prepare = std::chrono::duration_cast<FpMicroSeconds>(end_time_taken_cpu_renderer_prepare - start_time_taken_cpu_renderer_prepare).count() / 1'000'000.0f;
             }
+            bool const screenshot_write_in_progress =
+                _renderer->screenshot_write_task &&
+                _renderer->screenshot_write_task->not_finished > 0;
+            app_state.screenshot_writing = screenshot_write_in_progress;
+            _renderer->screenshot_pending = app_state.request_screenshot && !screenshot_write_in_progress;
+            app_state.request_screenshot = false;
+
             if (execute_frame)
             {
+                _renderer->finish_shader_hotload();
                 auto start_time_taken_cpu_renderer_record = std::chrono::steady_clock::now();
-                _renderer->main_task_graph.execute({ 
+                _renderer->main_task_graph.execute({
                     .debug_ui = &_ui_engine->main_task_graph_debug_ui,
                  });
                 auto end_time_taken_cpu_renderer_record = std::chrono::steady_clock::now();
                 app_state.time_taken_cpu_renderer_record = std::chrono::duration_cast<FpMicroSeconds>(end_time_taken_cpu_renderer_record - start_time_taken_cpu_renderer_record).count() / 1'000'000.0f;
             }
+
+            if (_renderer->screenshot_pending)
+            {
+                _gpu_context->device.wait_idle();
+                auto const * data = _gpu_context->device.buffer_host_address_as<u8>(_renderer->screenshot_readback_buf).value();
+                std::time_t const t = std::time(nullptr);
+                std::tm tm_buf = {};
+                localtime_s(&tm_buf, &t);
+                char time_str[32];
+                std::strftime(time_str, sizeof(time_str), "%Y%m%d_%H%M%S", &tm_buf);
+                auto task = std::make_shared<ScreenshotWriteTask>();
+                task->chunk_count = 1;
+                task->not_finished = 1;
+                auto const & cam = app_state.camera_controller;
+                task->path = std::filesystem::path("screenshots") / fmt::format(
+                    "screenshot_{}_pos{:.1f},{:.1f},{:.1f}_rot{:.2f},{:.2f}.png",
+                    time_str,
+                    cam.position.x, cam.position.y, cam.position.z,
+                    cam.yaw, cam.pitch);
+                if (!app_state.screenshot_path_override.empty())
+                {
+                    task->path = app_state.screenshot_path_override;
+                    app_state.screenshot_path_override.clear();
+                    _perf_test_screenshot_task = task;
+                }
+                task->pixels = std::vector<u8>(data, data + _renderer->screenshot_width * _renderer->screenshot_height * 4u);
+                task->width = _renderer->screenshot_width;
+                task->height = _renderer->screenshot_height;
+                _renderer->screenshot_write_task = task;
+                _threadpool->async_dispatch(task, TaskPriority::LOW);
+                _renderer->screenshot_pending = false;
+            }
+            update_perf_test();
+            update_test_plan();
         }
         _gpu_context->device.collect_garbage();
         ++app_state.frame_index;
     }
-    return 0;
+    return _exit_code;
+}
+
+void Application::update_programmed_moves()
+{
+    auto & render_context = *_renderer->render_context;
+    auto & camera = app_state.camera_controller;
+    auto & sky = render_context.render_data.sky_settings;
+    auto const camera_pose = [&]() -> ProgrammedMovePose
+    {
+        return ProgrammedMovePose{.position = camera.position, .yaw = camera.yaw, .pitch = camera.pitch};
+    };
+    auto const set_camera_pose = [&](ProgrammedMovePose const & pose)
+    {
+        camera.position = pose.position;
+        camera.yaw = pose.yaw;
+        camera.pitch = std::clamp(pose.pitch, -85.0f, 85.0f);
+        camera.forward = programmed_move_camera_forward(camera.yaw, camera.pitch);
+    };
+    auto const sun_pose = [&]() -> ProgrammedMovePose
+    {
+        return programmed_move_sun_pose(std::bit_cast<f32vec3>(sky.sun_direction));
+    };
+    auto const set_sun_pose = [&](ProgrammedMovePose const & pose)
+    {
+        sky.sun_direction = std::bit_cast<daxa_f32vec3>(programmed_move_sun_direction(pose));
+    };
+
+    // Free runs (property viewer buttons), real frame time.
+    if (app_state.camera_move.active || app_state.camera_move.return_pending)
+    {
+        ProgrammedMovePose pose = camera_pose();
+        ProgrammedMoveEvent const event = programmed_move_update(app_state.camera_move, pose, app_state.delta_time);
+        set_camera_pose(pose);
+        if (event == ProgrammedMoveEvent::FINISHED && app_state.camera_move_screenshot)
+        {
+            app_state.request_screenshot = true; // the last moving frame
+        }
+    }
+    if (app_state.sun_move.active || app_state.sun_move.return_pending)
+    {
+        ProgrammedMovePose pose = sun_pose();
+        programmed_move_update(app_state.sun_move, pose, app_state.delta_time);
+        set_sun_pose(pose);
+    }
 }
 
 void Application::update()
@@ -284,6 +583,7 @@ void Application::update()
     {
         _ui_engine->tg_debug_ui = _ui_engine->main_task_graph_debug_ui.update(_renderer->main_task_graph);
     }
+    update_programmed_moves();
     if (app_state.use_preset_camera)
     {
         app_state.cinematic_camera.process_input(*_window, app_state.delta_time);
@@ -291,7 +591,8 @@ void Application::update()
     if (app_state.control_observer) {
         app_state.observer_camera_controller.process_input(*_window, app_state.delta_time);
     }
-    else {
+    else
+    {
         app_state.camera_controller.process_input(*_window, app_state.delta_time);
     }
 
@@ -307,29 +608,8 @@ void Application::update()
             app_state.cinematic_camera.override_keyframe;
         if (_window->key_just_pressed(GLFW_KEY_J)) { app_state.control_observer = !app_state.control_observer; }
         if (_window->key_just_pressed(GLFW_KEY_K)) { app_state.reset_observer = true; }
-        if (_window->key_pressed(GLFW_KEY_LEFT_ALT) && _window->button_just_pressed(GLFW_MOUSE_BUTTON_1))
-        {
-            _renderer->gpu_context->shader_debug_context.detector_window_position = {
-                _window->get_cursor_x(),
-                _window->get_cursor_y(),
-            };
-        }
-        if (_window->key_pressed(GLFW_KEY_LEFT_ALT) && _window->key_just_pressed(GLFW_KEY_LEFT))
-        {
-            _renderer->gpu_context->shader_debug_context.detector_window_position.x -= 1;
-        }
-        if (_window->key_pressed(GLFW_KEY_LEFT_ALT) && _window->key_just_pressed(GLFW_KEY_RIGHT))
-        {
-            _renderer->gpu_context->shader_debug_context.detector_window_position.x += 1;
-        }
-        if (_window->key_pressed(GLFW_KEY_LEFT_ALT) && _window->key_just_pressed(GLFW_KEY_UP))
-        {
-            _renderer->gpu_context->shader_debug_context.detector_window_position.y -= 1;
-        }
-        if (_window->key_pressed(GLFW_KEY_LEFT_ALT) && _window->key_just_pressed(GLFW_KEY_DOWN))
-        {
-            _renderer->gpu_context->shader_debug_context.detector_window_position.y += 1;
-        }
+        if (_window->key_just_pressed(GLFW_KEY_F1)) { app_state.request_screenshot = true; }
+        if (_window->key_just_pressed(GLFW_KEY_F)) { _renderer->render_context->flashlight.enabled = !_renderer->render_context->flashlight.enabled; }
     }
 
     if (app_state.reset_observer)

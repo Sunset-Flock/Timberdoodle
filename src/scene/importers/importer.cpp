@@ -153,6 +153,16 @@ auto Importer::source_images(u32 source_index) const -> ManifestRange
     return _sources.at(source_index).images;
 }
 
+auto Importer::is_idle() const -> bool
+{
+    return _inflight_parses.empty() && _inflight_cooks.empty();
+}
+
+auto Importer::any_parse_failed() const -> bool
+{
+    return std::any_of(_sources.begin(), _sources.end(), [](ImportedSource const & source) { return source.stage == ImportStage::PARSE_FAILED; });
+}
+
 void Importer::publish_import(Scene & scene, ParsedSource parsed)
 {
     u32 const source_index = parsed.source_index;

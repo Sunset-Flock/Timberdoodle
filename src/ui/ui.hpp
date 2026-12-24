@@ -5,6 +5,7 @@
 #include <imgui_impl_glfw.h>
 #include <imgui_internal.h>
 #include <imgui.h>
+#include <implot.h>
 
 #include "../window.hpp"
 #include "../scene/scene.hpp"
@@ -72,6 +73,11 @@ struct RenderTimesHistory
     std::array<ScrollingBuffer<ImVec2, 10000>, RenderTimes::GROUP_COUNT> scrolling_ewa = {};
     std::array<ScrollingBuffer<ImVec2, 10000>, RenderTimes::GROUP_COUNT> scrolling_mean = {};
     std::array<ScrollingBuffer<ImVec2, 10000>, RenderTimes::GROUP_COUNT> scrolling_raw = {};
+    // Smoothed standard deviation per group (us), sampled with the group series above (same indices).
+    std::array<ScrollingBuffer<ImVec2, 10000>, RenderTimes::GROUP_COUNT> scrolling_std_dev = {};
+    // Per pass (flat timing index): smoothed average and smoothed standard deviation (us), shorter window.
+    std::array<ScrollingBuffer<ImVec2, 2000>, RenderTimes::FLAT_TIMINGS_COUNT> pass_average = {};
+    std::array<ScrollingBuffer<ImVec2, 2000>, RenderTimes::FLAT_TIMINGS_COUNT> pass_std_dev = {};
     i32 mean_sample_count = {};
 };
 
@@ -93,9 +99,6 @@ struct UIEngine
         bool demo_window = false;
         bool tg_debug_ui = false;
         u32 magnify_pixels = 7;
-        bool shader_debug_menu = false;
-        f32 fixed_camera_x_rotation_speed = 0.0f;
-        f32 debug_f32vec4_drag_speed = 0.05f;
         daxa::ImGuiRenderer imgui_renderer = {};
         SceneGraph scene_graph = {};
         PropertyViewer property_viewer = {};
@@ -110,7 +113,6 @@ struct UIEngine
         bool lights_mark_volume = false;
         i32 pgi_debug_visualization = {};
         i32 rtgi_debug_visualization = {};
-        i32 rtao_debug_visualization = {};
         i32 lights_debug_visualization = {};
         i32 visbuffer_debug_visualization = {};
         i32 vsm_debug_visualization = {};

@@ -4,6 +4,7 @@
 
 #include "shader_shared/shared.inl"
 #include "shader_shared/geometry.inl"
+#include "shader_lib/octahedral.hlsl"
 
 func firstbitlow_uint4(uint4 v) -> uint
 {
@@ -44,6 +45,39 @@ float3 TurboColormap(float x)
       dot(v4, kGreenVec4) + dot(v2, kGreenVec2),
       dot(v4, kBlueVec4)  + dot(v2, kBlueVec2)
     );
+}
+
+// Perceptual heatmap ramp that also increases in brightness monotonically.
+// x in [0,1]: black -> blue -> blurple(purple) -> red -> orange -> yellow.
+float3 Heatmap(float x)
+{
+    x = clamp(x, 0.0, 1.0);
+
+    // Control points along the ramp, getting continuously brighter.
+    // Non-uniform stop positions give more room to the mid-tones (purple->red->orange)
+    // where the eye is most sensitive.
+    const float3 c0 = float3(0.00, 0.00, 0.00); // black
+    const float3 c1 = float3(0.05, 0.02, 0.35); // deep blue
+    const float3 c2 = float3(0.35, 0.05, 0.72); // blurple / violet
+    const float3 c3 = float3(0.78, 0.08, 0.42); // magenta-red
+    const float3 c4 = float3(0.97, 0.20, 0.10); // red
+    const float3 c5 = float3(1.00, 0.60, 0.05); // orange
+    const float3 c6 = float3(1.00, 0.95, 0.35); // yellow
+    const float3 c7 = float3(1.00, 1.00, 1.00); // white
+
+    // Positions of each control point along x (monotonic, non-uniform).
+    const float p0 = 0.00, p1 = 0.13, p2 = 0.28, p3 = 0.44;
+    const float p4 = 0.60, p5 = 0.76, p6 = 0.90, p7 = 1.00;
+
+    float3 col;
+    if (x < p1)      col = lerp(c0, c1, (x - p0) / (p1 - p0));
+    else if (x < p2) col = lerp(c1, c2, (x - p1) / (p2 - p1));
+    else if (x < p3) col = lerp(c2, c3, (x - p2) / (p3 - p2));
+    else if (x < p4) col = lerp(c3, c4, (x - p3) / (p4 - p3));
+    else if (x < p5) col = lerp(c4, c5, (x - p4) / (p5 - p4));
+    else if (x < p6) col = lerp(c5, c6, (x - p5) / (p6 - p5));
+    else             col = lerp(c6, c7, (x - p6) / (p7 - p6));
+    return col;
 }
 
 float3 hsv2rgb(float3 c) {
@@ -127,85 +161,20 @@ func AtomicAddU64(__ref uint64_t dest, uint64_t value) -> uint64_t
     return original_value;
 }
 
-/// ===== From Shadertoy: https://www.shadertoy.com/view/llfcRl =====
-
-uint packSnorm2x12(float2 v) 
-{ 
-    uint2 d = uint2(round(2047.5 + v*2047.5));
-    return d.x|(d.y<<12u);
-}
-
-float2 unpackSnorm2x12(uint d) 
+// Normal + roughness in one uint: 24-bit octahedral normal (12:12) + 8-bit unorm roughness in the top byte.
+uint pack_normal_roughness( float3 nor, float roughness )
 {
-    return float2(uint2(d,d>>12)&4095u)/2047.5 - 1.0;
+    return (compress_normal_octahedral_24(nor) & 0xFFFFFFu) | (uint(round(saturate(roughness) * 255.0f)) << 24u);
 }
 
-float msign( float v )
+float3 unpack_normal_roughness_normal( uint data )
 {
-    return (v.x>=0.0) ? 1.0 : -1.0;
+    return uncompress_normal_octahedral_24(data & 0xFFFFFFu);
 }
 
-float2 msign2( float2 v )
+float unpack_normal_roughness_roughness( uint data )
 {
-    return float2( (v.x>=0.0) ? 1.0 : -1.0, 
-                 (v.y>=0.0) ? 1.0 : -1.0 );
-}
-
-uint compress_normal_octahedral_24( in float3 nor )
-{
-    nor /= ( abs( nor.x ) + abs( nor.y ) + abs( nor.z ) );
-    nor.xy = (nor.z >= 0.0) ? nor.xy : (1.0-abs(nor.yx))*msign2(nor.xy);
-    return packSnorm2x12(nor.xy);
-}
-
-float3 uncompress_normal_octahedral_24( uint data )
-{
-    float2 v = unpackSnorm2x12(data);
-    float3 nor = float3(v, 1.0 - abs(v.x) - abs(v.y));
-    float t = max(-nor.z,0.0);
-    nor.x += (nor.x>0.0)?-t:t;
-    nor.y += (nor.y>0.0)?-t:t;
-    return normalize( nor );
-}
-
-uint compress_normal_octahedral_32( in float3 nor )
-{
-    nor.xy /= ( abs( nor.x ) + abs( nor.y ) + abs( nor.z ) );
-    nor.xy  = (nor.z >= 0.0) ? nor.xy : (1.0-abs(nor.yx))*msign2(nor.xy);
-    uint2 d = uint2(round(32767.5 + nor.xy*32767.5));  
-    return d.x|(d.y<<16u);
-}
-
-float3 uncompress_normal_octahedral_32( uint data )
-{
-    uint2 iv = uint2( data, data>>16u ) & 65535u; 
-    float2 v = float2(iv)/32767.5 - 1.0;
-    float3 nor = float3(v, 1.0 - abs(v.x) - abs(v.y));
-    float t = max(-nor.z,0.0);
-    nor.x += (nor.x>0.0)?-t:t;
-    nor.y += (nor.y>0.0)?-t:t;
-    return normalize( nor );
-}
-
-float2 map_octahedral(float3 nor) {
-    const float fac = 1.0f / (abs(nor.x) + abs(nor.y) + abs(nor.z));
-    nor.x *= fac;
-    nor.y *= fac;
-    if (nor.z < 0.0f) {
-        const float2 temp = nor.xy;
-        nor.x = (1.0f - abs(temp.y)) * msign(temp.x);
-        nor.y = (1.0f - abs(temp.x)) * msign(temp.y);
-    }
-    return float2(nor.x, nor.y) * 0.5f + 0.5f;
-}
-
-float3 unmap_octahedral(float2 v) {
-    v = v * 2.0f - 1.0f;
-    float3 nor = float3(v, 1.0f - abs(v.x) - abs(v.y)); // Rune Stubbe's version,
-    float t = max(-nor.z, 0.0f);                        // much faster than original
-    nor.x += (nor.x > 0.0f) ? -t : t;                   // implementation of this
-    nor.y += (nor.y > 0.0f) ? -t : t;                   // technique
-    return normalize(nor);
+    return float(data >> 24u) * (1.0f / 255.0f);
 }
 
 float interpolate_float(daxa_f32vec3 derivator, float v0, float v1, float v2)
@@ -344,6 +313,61 @@ RayAABBResult intersect_ray_with_aabb( const float3 ray_origin, const float3 ray
     // To remove the side effect of reporting a false hit I max the t_near with 0.0f.
     // This also has the added benefit of having near be as 0 when inside of the AABB.
     return RayAABBResult(max(t_near, 0.0), t_far);
+}
+
+// Picks the representative pixel of a 2x2 downsample block by linear view depth (0 == sky).
+// The representative is the depth most central to the quad — not the closest, not the furthest —
+// found as the L1 geometric median of the four depths, which rejects both near outliers (a stray
+// foreground sliver) and far outliers (a background pixel bleeding in).
+// A small foreground term nudges the pick toward the nearer pixels. It is scaled by each pixel's
+// distance to the quad's nearest depth, so it only matters when the quad straddles a large depth gap
+// and vanishes when all four pixels sit close together.
+// Ties (flat surfaces, near-identical depths) keep the lower index; the layout is idx = x | (y<<1),
+// so that is top-then-left, resolving flat edges consistently instead of wobbling side to side.
+// Sky pixels (depth == 0) are excluded and only win when all four are sky.
+int quad_downsample_representative(float depths[4])
+{
+    // Linear depth: the smallest non-sky depth is the nearest.
+    const float4 surface_depths = select(float4(depths[0], depths[1], depths[2], depths[3]) != 0.0f,
+                                         float4(depths[0], depths[1], depths[2], depths[3]), 1e30f);
+    const float min_depth = min(min(surface_depths.x, surface_depths.y), min(surface_depths.z, surface_depths.w));
+
+    // Small weight on distance-to-nearest. Kept low so it only breaks otherwise-close ties, and
+    // because it multiplies the depth gap it stays negligible on tight quads.
+    const float foreground_bias = 0.25f;
+
+    // L1 distance of each depth to all others (lower = more central = better representative), plus
+    // the foreground bias. Sky pixels stay "infinitely bad" so they never beat a real surface.
+    float depth_dist[4] = { 1e30f, 1e30f, 1e30f, 1e30f };
+    [unroll]
+    for (int i = 0; i < 4; ++i)
+    {
+        float dist = 
+            depths[0] != 0.0f ? abs(depths[i] - depths[0]) : 0.0f +
+            depths[1] != 0.0f ? abs(depths[i] - depths[1]) : 0.0f +
+            depths[2] != 0.0f ? abs(depths[i] - depths[2]) : 0.0f +
+            depths[3] != 0.0f ? abs(depths[i] - depths[3]) : 0.0f +
+            foreground_bias * (depths[i] - min_depth);
+        depth_dist[i] = depths[i] != 0.0f ? dist : 1e30f;
+    }
+
+    // Distances within this (depth-scaled) band count as equal, so a flat surface's near-identical
+    // depths all tie and fall through to the spatial (top-then-left) tiebreak below.
+    const float repr_tol = 0.02f * min_depth;
+
+    int rep = 0; // default when every pixel is sky
+    [unroll]
+    for (int i = 1; i < 4; ++i)
+    {
+        if (depths[i] == 0.0f) continue;
+        if (depths[rep] == 0.0f) { rep = i; continue; }
+
+        // Only replace when strictly better than the tolerance band; on a tie we keep the lower
+        // index (top-then-left), since i increases through the loop.
+        if (depth_dist[i] < depth_dist[rep] - repr_tol)
+            rep = i;
+    }
+    return rep;
 }
 
 /// ===== =====

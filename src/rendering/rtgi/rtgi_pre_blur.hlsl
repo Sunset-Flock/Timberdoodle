@@ -4,6 +4,7 @@
 
 #include "shader_lib/transform.hlsl"
 #include "shader_lib/misc.hlsl"
+#include "shader_lib/debug.glsl"
 #include "rtgi_shared.hlsl"
 
 [[vk::push_constant]] RtgiPreBlurPush rtgi_pre_blur_push;
@@ -20,6 +21,7 @@ float2 rand_concentric_sample_disc_center_focus()
 func entry_adaptive_blur(uint2 dtid : SV_DispatchThreadID)
 {
     let push = rtgi_pre_blur_push;
+    let rtgi_settings = push.attach.globals.rtgi_settings;
     if (any(dtid.xy >= push.size))
     {
         return;
@@ -31,116 +33,131 @@ func entry_adaptive_blur(uint2 dtid : SV_DispatchThreadID)
     const float2 inv_half_res_render_target_size = rcp(half_res_render_target_size);
     const uint2 halfres_pixel_index = dtid;
 
-    // Load half res depth, normal and sample count
-    const float pixel_depth = push.attach.view_cam_half_res_depth.get()[halfres_pixel_index];
-    const float pixel_vs_depth = linearise_depth(pixel_depth, camera.near_plane);
-    const float3 pixel_face_normal = uncompress_normal_octahedral_32(push.attach.view_cam_half_res_face_normals.get()[halfres_pixel_index]);
+    const PixelData pixel = calc_pixel_data(dtid, inv_half_res_render_target_size, camera, push.attach.view_cam_half_res_depth.get(), push.attach.view_cam_half_res_face_normals.get());
+    const float pixel_width_ws = rtgi_half_res_pixel_width_ws(inv_half_res_render_target_size, camera.near_plane, pixel.depth_vs);
+    const float pixel_width_ws_rcp = rcp(pixel_width_ws);
 
-    if (pixel_depth == 0.0f)
+    if (pixel.depth_vs == 0.0f)
     {
         return;
     }
-    
-    // reconstruct pixel positions based on depth
-    const float2 uv = (float2(dtid.xy) + 0.5f) * inv_half_res_render_target_size;
-    const float3 ndc = float3(uv * 2.0f - 1.0f, pixel_depth);
-    const float4 world_position_pre_div = mul(camera.inv_view_proj, float4(ndc, 1.0f));
-    const float3 world_position = world_position_pre_div.xyz / world_position_pre_div.w;
-    const float3 vs_position = mul(camera.view, float4(world_position, 1.0f)).xyz;
-    const float3 vs_normal = mul(camera.view, float4(pixel_face_normal, 0.0f)).xyz;
 
-    const uint thread_seed = push.attach.globals.frame_index;
+    // Per pixel seed way too expensive.
+    const uint iter_shift = 1743216;
+    const uint prime_shift0 = 257;   // just over typical period of frame time roughly (32 - 255 accum frames)
+    const uint prime_shift1 = 9629;  // just over typical period of frame width x (480 - 8192)
+    const uint prime_shift2 = 10069; // just over typical period of frame height y (480 - 8192)
+    const uint frame_seed = rtgi_settings.animate_noise ? push.attach.globals.trunk_flt_frame_index * prime_shift0 : 0u;
+    const uint thread_seed =
+        iter_shift * push.iteration +
+        frame_seed +
+        dtid.x * prime_shift1 + dtid.y* prime_shift2 +
+        // (dtid.y & 0x1) * 2 + (dtid.x & 0x1) +
+        0;
     rand_seed(thread_seed);
 
-    // Load pixels diffuse before value, used for width estimation and fallback diffuse
-    const float4 pixel_value = push.attach.rtgi_diffuse_before.get()[halfres_pixel_index];
+    // inf mean signals that this pixel doesn't belong to its quad's representative surface (e.g. a depth discontinuity within the 2x2 blur-cell).
+    // Pre-blur can't do anything meaningful with these pixels since their geometry context is mismatched — pass through raw and let post-blur clean them up.
+    const float pixel_radiance_mean_perceptual = push.attach.perceptual_radiance_image.get()[dtid.xy];
+    if (isinf(pixel_radiance_mean_perceptual))
+    {
+        push.attach.rtgi_diffuse_blurred.get()[halfres_pixel_index]  = push.attach.rtgi_diffuse_before.get()[halfres_pixel_index];
+        push.attach.rtgi_diffuse2_blurred.get()[halfres_pixel_index] = push.attach.rtgi_diffuse2_before.get()[halfres_pixel_index].rg;
+        return;
+    }
 
-    // Sample disc around normal
-    const float pixel_ws_size = inv_half_res_render_target_size.y * camera.near_plane * rcp(pixel_depth + 0.000000001f);
+    const float ao_guide    = push.attach.ao_guide_image.get()[dtid.xy];
+    const float ao_guide_radius_scale = rtgi_settings.pre_blur_ao_guiding ? lerp(rtgi_settings.ao_guide_floor, 1.0f, ao_guide) : 1.0f;
 
-    const float pixel_std_dev = push.attach.spatial_std_dev_image.get()[dtid.xy];
-
-    const bool variance_guiding_enabled = true;
-
-    // Filter guide is squared here for two reasons.
-    // 1. the filter is stochastic, so we must make sure many samples actually hit something usable, this means scaling down a lot on geometric detail (contained in filter guide)
-    // 2. Low frequency noise on low detail noise is exponentially more perceptable than on low detail surfaces, so we scale the guide (containing surface detail)
-    const float pixel_filter_guide = square(square(push.attach.filter_guide_image.get()[dtid.xy]));
-
-    //debug_image_tile_draw(push.attach.debug_image.get(), 1, dtid, float4(TurboColormap(pixel_filter_guide), 2), 2);
-
-    float blur_radius = max(2.0f, push.attach.globals.rtgi_settings.pre_blur_base_width * pixel_filter_guide);
-    //debug_image_tile_draw(push.attach.debug_image.get(), 2, dtid, float4((blur_radius).xxx, 2), 2);
+    const float iteration_scaling = rsqrt((float)rtgi_settings.pre_blur_iterations);
+    float blur_radius = max(1.0f, (float)rtgi_settings.pre_blur_base_width * ao_guide_radius_scale * iteration_scaling);
 
     // We want the kernel to align with the surface, 
     // but on shallow angles we would loose too much pixel footprint, 
     // so we bias the normal to face the camera more.
     const float ss_gradient_view_bias = 0.01f;
-    const float3 biased_vs_normal = lerp(vs_normal, float3(0,0,1), ss_gradient_view_bias);
+    const float3 biased_vs_normal = lerp(pixel.normal_vs, float3(0,0,1), ss_gradient_view_bias);
     const float2 ss_gradient = float2(
         sin(acos(biased_vs_normal.x)),
         sin(acos(biased_vs_normal.y)),
-    ) * inv_half_res_render_target_size;
+    );
 
-    uint samples = lerp(8.0f, 16.0f, pixel_filter_guide);
+    uint samples = max(1u, (uint)((float)rtgi_settings.pre_blur_sample_count * rcp(rtgi_settings.pre_blur_iterations)));
 
-    float4 blurred_accum = push.attach.rtgi_diffuse_before.get()[dtid.xy];
-    const float pixel_y = blurred_accum.w;
-    float2 blurred_accum2 = push.attach.rtgi_diffuse2_before.get()[dtid.xy].rg;
+    // Disc rotation: identical for all pixels within an iteration, but differs between
+    // frames and between iterations. This reorients the (spatially uniform) disc pattern
+    // so that temporal accumulation and successive blur iterations average over many
+    // orientations instead of the same one, without adding any per-pixel cost.
+    const float golden_angle = 2.39996323f; // radians, spreads successive indices maximally
+    const uint frame_rot_index = rtgi_settings.animate_noise ? push.attach.globals.trunk_flt_frame_index : 0u;
+    const float rot_angle = ((float)frame_rot_index + (float)push.iteration * 0.61803399f) * golden_angle;
+    float rot_sin, rot_cos;
+    sincos(rot_angle, rot_sin, rot_cos);
+    const float2x2 disc_rotation = float2x2(rot_cos, -rot_sin, rot_sin, rot_cos);
+
+    const bool firefly_energy_compensation_allowed = push.iteration == 0;
+
+    // Ray-count sample weighting: pixels that shot more rays this frame carry more of a
+    // converged signal, so we let their radiance dominate the blur (center pixel included).
+    const bool ray_count_sample_weighting = rtgi_settings.pre_blur_ray_count_sample_weighting != 0;
+    const float center_ray_count_weight = ray_count_sample_weighting ? max(1.0f, float(push.attach.ray_count_image.get()[dtid.xy])) : 1.0f;
+
     float valid_sample_count = 1.0f;
-    float weight_accum = push.attach.firefly_factor_image.get()[dtid.xy] * RTGI_MAX_FIREFLY_FACTOR;
+    float weight_accum = ( firefly_energy_compensation_allowed ? push.attach.firefly_factor_image.get()[dtid.xy] : 1.0f ) * valid_sample_count * center_ray_count_weight;
+    float4 blurred_accum = push.attach.rtgi_diffuse_before.get()[dtid.xy] * weight_accum;
+    float2 blurred_accum2 = push.attach.rtgi_diffuse2_before.get()[dtid.xy].rg * weight_accum;
 
-    for (uint s = 0; s < samples; ++s)
-    {        
-        const float2 disc_noise = rand_concentric_sample_disc_center_focus();
+    const uint poisson_offset = rtgi_settings.animate_noise ? (uint(push.attach.globals.trunk_flt_frame_index) & 7u) : 0u;
+    for (uint s = 0; s < samples - 1; ++s)
+    {
+        //const float2 disc_noise = rand_concentric_sample_disc_center_focus();
+        const float2 disc_noise = mul(disc_rotation, g_Poisson16[(s + poisson_offset) & 15u].xy);
         const float2 sample_2d = disc_noise * blur_radius;
-        const float3 sample_ndc = ndc + float3(ss_gradient * sample_2d, 0.0f);
+        const float2 sample_ndc = pixel.ndc + ss_gradient * sample_2d * inv_half_res_render_target_size * 2.0f;
         // Wiggle does two things:
         // - rand_concentric_sample_disc_center_focus creates a LOT of samples at the center texel, the wiggle moves many of those out by one pixel
         // - at shallow angles the kernel can become 1 pixel wide due to the gradient based shape, the wiggle breaks this up.
-        const float2 pixel_index_wiggle = disc_noise * 0.5f; 
+        const float2 pixel_index_wiggle = disc_noise * 0.5f;
         const float2 sample_uv = sample_ndc.xy * 0.5f + 0.5f;
-        const int2 sample_index_i = clamp(int2(sample_uv * half_res_render_target_size + pixel_index_wiggle), int2(0, 0), int2(half_res_render_target_size) - 1);
-        const uint2 sample_index = uint2(sample_index_i);
+        const int2 sample_index_i = int2(sample_uv * half_res_render_target_size + pixel_index_wiggle);
+        // Taps that fall outside the image get zero weight rather than clamping onto (and
+        // over-weighting) the edge pixel. Index is still clamped so the loads stay in bounds.
+        const bool out_of_bounds = any(sample_index_i < int2(0, 0)) || any(sample_index_i >= int2(half_res_render_target_size));
+        const uint2 sample_index = uint2(clamp(sample_index_i, int2(0, 0), int2(half_res_render_target_size) - 1));
 
         // Load sample data
+        const PixelData sample = calc_pixel_data(sample_index, inv_half_res_render_target_size, camera, push.attach.view_cam_half_res_depth.get(), push.attach.view_cam_half_res_face_normals.get());
         const float4 sample_sh_y = push.attach.rtgi_diffuse_before.get()[sample_index];
-        const float2 sample_cocg = push.attach.rtgi_diffuse2_before.get()[sample_index].rg;
-        const float3 sample_value_normal = uncompress_normal_octahedral_32(push.attach.view_cam_half_res_face_normals.get()[sample_index]);
-        const float sample_value_depth = push.attach.view_cam_half_res_depth.get()[sample_index];
-        const float3 sample_value_ndc = float3(sample_ndc.xy, sample_value_depth);
-        const float4 sample_value_vs_pre_div = mul(camera.inv_proj, float4(sample_value_ndc, 1.0f));
-        const float3 sample_value_vs = sample_value_vs_pre_div.xyz * rcp(sample_value_vs_pre_div.w);
+        const float sample_radiance_mean_perceptual = push.attach.perceptual_radiance_image.get()[sample_index.xy];
 
-        // Calculate validity weights
-        const float geometric_weight = planar_surface_weight(inv_half_res_render_target_size, camera.near_plane, pixel_depth, vs_position, vs_normal, sample_value_vs);
-        const float normal_weight = normal_similarity_weight(pixel_face_normal, sample_value_normal);
+        const float geometric_weight = calc_similar_surface_weight(pixel_width_ws_rcp, pixel.position_ws, pixel.normal_ws, sample.position_ws, sample.normal_ws);
+        const float normal_weight = calc_similar_normal_weight(pixel.normal_ws, sample.normal_ws);
 
-        // Not physically accurate, but does two very important things:
+        float perceptual_difference_weight = 1.0f;
+        if (rtgi_settings.pre_blur_perceptual_difference_guiding && !(isinf(sample_radiance_mean_perceptual)))
+        {
+            perceptual_difference_weight = calc_perceptual_difference_weight(pixel_radiance_mean_perceptual, sample_radiance_mean_perceptual, rtgi_settings.pre_blur_perceptual_radiance_guide_tolerance);
+        }
+
+        // Hacky, but works:
         // * clamped fireflys are distributed to more pixels, this recovers lost energy from the firefly clamp
         // * as bright pixels are spread much more than others, this increases their temporal stability by a lot, allowing a higher firefly ceiling and more temporal stability
-        const float firefly_power = push.attach.firefly_factor_image.get()[sample_index].x * RTGI_MAX_FIREFLY_FACTOR;
-        
-        // Variance guiding:
-        // * anything before two std deviations is weighted 1.0f, past that it decreases by 1 / (1.0f + y_difference)
-        // * improves shadowing contact detail
-        // * Variance guiding makes image too unstable, must improve heuristic. Currently the filter is too stochastic to properly use variance guiding.
-        const float relative_sample_y_deviation = (max(1.0f, max(0.0f, sample_sh_y.w - pixel_y) / (pixel_std_dev + pixel_y * 0.00001f)) * 0.5f);
-        const float relative_sample_y_weight = select(variance_guiding_enabled, 1.0f / relative_sample_y_deviation, 1.0f);
+        const float firefly_power = firefly_energy_compensation_allowed ? (push.attach.firefly_factor_image.get()[sample_index.xy]) : 1.0f;
 
-        const float weight = geometric_weight * normal_weight * firefly_power;// * relative_sample_y_weight;
-        
-        #if 1
+        const float sample_ray_count_weight = ray_count_sample_weighting ? max(1.0f, float(push.attach.ray_count_image.get()[sample_index.xy])) : 1.0f;
+
+        const bool is_sky = sample.depth_vs == 0.0f;
+
+        #if 0
         if (all(dtid.xy == half_res_render_target_size/2))
         {
-            // push.attach.debug_image.get()[sample_index] = lerp(float4(0,1,0,1), float4(1,1,1,1), weight);
-            
-            debug_image_tile_draw(push.attach.debug_image.get(), -1, sample_index, lerp(float4(0,1,0,2), float4(1,1,1,2), weight), 2);
+            write_debug_image(push.attach.debug_image.get(), -1, sample_index, lerp(float4(1,0,0,2), float4(0,1,0,2), perceptual_difference_weight), 2);
         }
         #endif
-        
+
+        const float2 sample_cocg = push.attach.rtgi_diffuse2_before.get()[sample_index].rg;
+        const float weight = out_of_bounds ? 0.0f : (geometric_weight * normal_weight * firefly_power * perceptual_difference_weight * sample_ray_count_weight);
         // Sky pixels contain garbage, prevent writing anything that involved them in calculations.
-        const bool is_sky = sample_value_depth == 0.0f;
         if (!is_sky)
         {
             // Accumulate blurred diffuse

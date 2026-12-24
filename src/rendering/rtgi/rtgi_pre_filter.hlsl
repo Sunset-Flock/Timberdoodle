@@ -4,302 +4,597 @@
 
 #include "shader_lib/transform.hlsl"
 #include "shader_lib/misc.hlsl"
+#include "shader_lib/debug.glsl"
 #include "rtgi_shared.hlsl"
 
 [[vk::push_constant]] RtgiPreFilterPush rtgi_pre_filter_prepare_push;
 
-// Because of the +1
-static const float PERCEPTUAL_SPACE_MULTIPLIER = 1e1f;
+// Firefly ceiling application: 0 = hard over-exposure clamp (factor = 1/max(over,1), a corner at the
+// ceiling), 1 = softplus soft-knee (see firefly_softplus_clamp_factor). The soft knee removes the
+// corner so a ray hovering at the ceiling stops toggling between "passed" and "clamped" frame to frame.
+#define RTGI_FIREFLY_SOFTPLUS_CLAMP 1
+// Knee sharpness for the softplus path. Larger -> tighter knee, closer to the hard clamp.
+#define RTGI_FIREFLY_SOFTPLUS_SHARPNESS 8.0f
 
-__generic<uint N>
-func linear_to_perceptual(vector<float, N> v) -> vector<float, N> 
-{
-    return log(max(v, 1e-8f) * PERCEPTUAL_SPACE_MULTIPLIER);
-}
+// Firefly ceiling also counts the pixel's OTHER rays (same signal) as neighbors. With ray redistribution a
+// pixel can shoot many rays in one frame; those siblings are the closest possible neighborhood. The log rgb
+// of all the pixel's rays is summed once into the ceiling reference, and each ray subtracts its own
+// contribution again before it is clamped, so a ray never inflates its own ceiling and no per-ray loop over
+// the siblings is needed. Pixels with <= 1 ray are bit-identical to the ring-only ceiling.
+#define RTGI_FIREFLY_SIBLING_RAYS 1
+// Reference weight of one sibling ray (a fully surface-similar ring cell weighs 1).
+#define RTGI_FIREFLY_SIBLING_RAY_WEIGHT 1.0f
 
-__generic<uint N>
-func perceptual_to_linear(vector<float, N> v) -> vector<float, N> 
-{
-    return (exp(v)) / PERCEPTUAL_SPACE_MULTIPLIER;
-}
-
-// The center blur is used to preserve firefly energy by flat filtering all pixels in a star kernel covering 5 pixels.
-func is_part_of_center_blur(int2 index) -> bool
-{
-    return (abs(index.x) + abs(index.y) <= 1);
-}
-
-static const int FILTER_STRIDE = 1;
-static const int TOTAL_FILTER_REACH = 2;
-static const int TOTAL_INNER_FILTER_REACH = 1;                                         // Inner filter calculates geometry aware metrics: footprint valid samples ratio, star blur, ray length average
-static const int FILTER_TAPS_TOTAL = square(TOTAL_FILTER_REACH * 2 + 1);
-static const int INNER_FILTER_TAPS_TOTAL = square(TOTAL_INNER_FILTER_REACH * 2 + 1);
-static const int STAR_BLUR_TAPS = 5;                                                    // 5 generally yields the best cost to use ratio.
-static const int GEOMETRIC_MEAN_TAPS_TOTAL = FILTER_TAPS_TOTAL - STAR_BLUR_TAPS;              // 20 geometric mean taps are a good ratio against the 5 center blur taps.
+// Outer gather reaches EXTENT cells at STRIDE spacing → EXTENT*STRIDE cells = EXTENT*STRIDE*2 pixels per side.
+static const int QUAD_HALO_CELLS   = RTGI_QUAD_FILTER_EXTENT * RTGI_QUAD_FILTER_STRIDE;
+static const int TOTAL_FILTER_REACH = QUAD_HALO_CELLS * 2;
 
 static const int PRELOAD_SIZE_X = RTGI_PRE_BLUR_PREPARE_X + TOTAL_FILTER_REACH * 2;
-static const int PRELOAD_SIZE_Y = RTGI_PRE_BLUR_PREPARE_X + TOTAL_FILTER_REACH * 2;
-groupshared float4 gs_sample_value_vs[PRELOAD_SIZE_X][PRELOAD_SIZE_Y]; // .xyz = sample vs space pos, .w = depth
-// Full PRELOAD_SIZE (20x20) gives a 2-pixel border, supporting stride 1 and stride 2 gradients
-// RGB packed as R8G8B8 in the low 24 bits of a uint
-groupshared uint gs_albedo_rgb[PRELOAD_SIZE_X][PRELOAD_SIZE_Y];
+static const int PRELOAD_SIZE_Y = RTGI_PRE_BLUR_PREPARE_Y + TOTAL_FILTER_REACH * 2;
 
-func src_to_preload_index(int2 src_index, int2 gid) -> int2
+// idx is a groupshared *tile* index (same space as gs_quad_pos_depth / gs_quad_normals_oct).
+// Normals are preloaded into LDS in the position-preload loop, so this is a plain LDS read.
+#define LOAD_NORMAL_OCT(tile_idx) gs_quad_normals_oct[(tile_idx).x][(tile_idx).y]
+
+// --- 2x2-blurred radiance grid and per-quad CoV ---
+// gs_radiance_blurred covers (WG/2 + 4) x (WG/2 + 4) = 12x12 entries.
+// Each entry is the average Y (radiance) of a 2x2 block of the per-pixel ray means, stride 2.
+// Entries 0–1 and 10–11 extend 2 blur-cells (= 4 input pixels) past each workgroup edge.
+static const int NUM_QUADS_X      = RTGI_PRE_BLUR_PREPARE_X / 2;
+static const int NUM_QUADS_Y      = RTGI_PRE_BLUR_PREPARE_Y / 2;
+static const int GS_RADIANCE_DIM_X   = NUM_QUADS_X + RTGI_QUAD_FILTER_EXTENT * RTGI_QUAD_FILTER_STRIDE * 2;
+static const int GS_RADIANCE_DIM_Y   = NUM_QUADS_Y + RTGI_QUAD_FILTER_EXTENT * RTGI_QUAD_FILTER_STRIDE * 2;
+static const int GS_RADIANCE_TOTAL   = GS_RADIANCE_DIM_X * GS_RADIANCE_DIM_Y;
+// Surrounding cells of a (2*E+1)^2 neighborhood minus center, split evenly across 4 lanes.
+// Works for E=1 (8→2/lane), E=2 (24→6/lane), E=3 (48→12/lane).
+static const int QUAD_FILTER_DIM   = RTGI_QUAD_FILTER_EXTENT * 2 + 1;
+groupshared float4 gs_blur_color[GS_RADIANCE_DIM_X][GS_RADIANCE_DIM_Y];     // .xyz = rgb, .w = radiance (geometry-aware averaged, perceptual space)
+groupshared float4 gs_quad_position_depth[GS_RADIANCE_DIM_X][GS_RADIANCE_DIM_Y];        // .xyz = representative vs pos, .w = depth (sky→0)
+groupshared float3 gs_quad_normal_ws[GS_RADIANCE_DIM_X][GS_RADIANCE_DIM_Y]; // unpacked face normal per blur-cell (precomputed so the quad loop skips the octahedral decode)
+groupshared float  gs_quad_rayshortness[GS_RADIANCE_DIM_X][GS_RADIANCE_DIM_Y]; // mean ray shortness [0,1] per blur-cell
+groupshared float  gs_quad_raycount[GS_RADIANCE_DIM_X][GS_RADIANCE_DIM_Y];     // mean rays-shot per blur-cell (for firefly-ring ceiling reduction)
+// Per blur-cell validity: 1 = has rays, 0 = none. A cell can be real geometry without rays (sparse ray rates); every
+// ring consumer gates its contribution by this flag.
+groupshared float gs_quad_valid[GS_RADIANCE_DIM_X][GS_RADIANCE_DIM_Y];
+groupshared float4 gs_quad_pos_depth[PRELOAD_SIZE_X][PRELOAD_SIZE_Y];  // .xyz = ws pos, .w = depth; full 12×12 tile
+groupshared uint   gs_quad_normals_oct[PRELOAD_SIZE_X][PRELOAD_SIZE_Y]; // packed octahedral normals; full tile, indexed by tile coord
+
+// Numerically-stable softplus: ln(1 + e^z) without overflowing for large positive z.
+func rtgi_softplus(float z) -> float
 {
-    const int2 src_group_base_index = int2(gid) * int2(RTGI_PRE_BLUR_PREPARE_X, RTGI_PRE_BLUR_PREPARE_Y) - TOTAL_FILTER_REACH;
-    return clamp(src_index - src_group_base_index, int2(0,0), int2(PRELOAD_SIZE_X-1, PRELOAD_SIZE_Y-1));
+    return max(z, 0.0f) + log(1.0f + exp(-abs(z)));
 }
 
-    func unpack_rgb(uint p) -> float3 { return float3(p & 0xFF, (p >> 8) & 0xFF, (p >> 16) & 0xFF) * (1.0f / 255.0f); }
+// Hue-preserving firefly clamp factor for an over-exposure ratio `over` (= ray perceived brightness /
+// ceiling perceived brightness). Multiply the ray's rgb by the returned factor to clamp it. This is the
+// softplus soft-knee replacement for the hard `1 / max(over, 1)`: ~1 while the ray is under the ceiling,
+// ~1/over far above it (so the ray lands on the ceiling), but smooth through over == 1 instead of a hard
+// corner. Closed form: (1 + over^sharpness)^(-1/sharpness); larger sharpness -> tighter knee. Factor is
+// always in (0, 1], so it only ever attenuates.
+func firefly_softplus_clamp_factor(float over, float sharpness) -> float
+{
+    const float r = log(max(over, 1e-8f));                          // log over-exposure; > 0 == over ceiling
+    const float soft_min0 = -rtgi_softplus(-sharpness * r) / sharpness; // soft min(r, 0)
+    return exp(soft_min0 - r);
+}
+
+// Diffuse firefly ceiling reference (log space, tolerance not yet added) from weighted log-rgb sums:
+// geometry-aware mean, tightened with the non-geometry-aware mean when `tighten` (sparse neighborhood).
+// `fallback` stands in for a mean whose weight is 0.
+func firefly_diffuse_ceiling_reference(float3 sum_geo, float weight_geo, float3 sum, float weight, float3 fallback, bool tighten) -> float3
+{
+    const float3 geo    = weight_geo > 0.0f ? sum_geo / weight_geo : fallback;
+    const float3 nongeo = weight     > 0.0f ? sum     / weight     : fallback;
+    const float3 both   = min(geo, nongeo);
+    const float3 ref_geo    = weight_geo > 0.0f ? geo    : both;
+    const float3 ref_nongeo = weight     > 0.0f ? nongeo : both;
+    return tighten ? min(ref_geo, ref_nongeo) : ref_geo;
+}
 
 [shader("compute")]
 [numthreads(RTGI_PRE_BLUR_PREPARE_X, RTGI_PRE_BLUR_PREPARE_Y,1)]
-func entry_prepare(uint2 dtid : SV_DispatchThreadID, uint2 gtid : SV_GroupThreadID, uint2 gid : SV_GroupID)
+func entry_prepare(uint2 dtid_raw : SV_DispatchThreadID, uint2 gtid_raw : SV_GroupThreadID, uint2 gid : SV_GroupID)
 {
     let push = rtgi_pre_filter_prepare_push;
     RWTexture2D<float4> dbg = push.attach.debug_image.get();
 
+    // Ray statistics: the pre-filter runs after both trace paths, so the counters are final here.
+    if (all(dtid_raw == uint2(0, 0)))
+    {
+        push.attach.globals.readback.rtgi_requested_rays = push.attach.ray_counters->requested_rays;
+        push.attach.globals.readback.rtgi_shot_rays = push.attach.ray_counters->shot_rays;
+    }
+
     // Load and precalculate constants
     CameraInfo *camera = &push.attach.globals->view_camera;
     const float2 inv_half_res_render_target_size = rcp(float2(push.size));
-    const uint2 half_res_index = dtid.xy;
-    const uint2 clamped_index = min( half_res_index, push.size - 1u );      // Can not early out because we perform group shared memory barriers later!
+    // Per-pixel identity (clamped_index / grad_idx / depth / world position) is computed AFTER the preload
+    // from the RESWIZZLED thread id (see below). The cooperative preload only needs gtid_raw, and using
+    // the raw linear layout keeps its loads coalesced.
 
-    // Precalculate surrounding view space position data for geometric testing
+    // === GS position preload: all 64 threads reconstruct WS positions for the full 16x16 area ===
     {
         [unroll]
-        for (uint group_iter_x = 0; group_iter_x < round_up_div(PRELOAD_SIZE_X, RTGI_PRE_BLUR_PREPARE_X); ++group_iter_x)
+        for (uint iter_x = 0; iter_x < round_up_div(PRELOAD_SIZE_X, RTGI_PRE_BLUR_PREPARE_X); ++iter_x)
         {
             [unroll]
-            for (uint group_iter_y = 0; group_iter_y < round_up_div(PRELOAD_SIZE_Y, RTGI_PRE_BLUR_PREPARE_Y); ++group_iter_y)
+            for (uint iter_y = 0; iter_y < round_up_div(PRELOAD_SIZE_Y, RTGI_PRE_BLUR_PREPARE_Y); ++iter_y)
             {
-                const int2 in_preload_index = int2(group_iter_x * RTGI_PRE_BLUR_PREPARE_X, group_iter_y * RTGI_PRE_BLUR_PREPARE_Y) + int2(gtid);
-                const int2 src_group_base_index = int2(gid) * int2(RTGI_PRE_BLUR_PREPARE_X, RTGI_PRE_BLUR_PREPARE_Y) - TOTAL_FILTER_REACH;
-                const int2 src_index = src_group_base_index + in_preload_index;
-                int2 clamped_src_index = clamp(src_index, int2(0,0), int2(push.size - 1));
-                const int2 max_index = push.size - 1;
-                clamped_src_index = flip_oob_index(clamped_src_index, max_index);
-
-                if (all(in_preload_index < int2(PRELOAD_SIZE_X, PRELOAD_SIZE_Y)))
+                const int2 in_idx = int2(iter_x * RTGI_PRE_BLUR_PREPARE_X + gtid_raw.x, iter_y * RTGI_PRE_BLUR_PREPARE_Y + gtid_raw.y);
+                if (all(in_idx < int2(PRELOAD_SIZE_X, PRELOAD_SIZE_Y)))
                 {
-                    const float preload_depth = push.attach.view_cam_half_res_depth.get()[clamped_src_index];
-                    const float2 uv = (float2(clamped_src_index.xy) + 0.5f) * inv_half_res_render_target_size;
-                    const float3 sample_value_ndc = float3(uv * 2.0f - 1.0f, preload_depth);
-                    const float4 sample_value_vs_pre_div = mul(camera.inv_proj, float4(sample_value_ndc, 1.0f));
-                    const float3 sample_value_vs = sample_value_vs_pre_div.xyz * rcp(sample_value_vs_pre_div.w);
-                    gs_sample_value_vs[in_preload_index.x][in_preload_index.y] = float4(sample_value_vs, preload_depth);
-
-                    const float3 alb = push.attach.view_cam_half_res_albedo.get()[clamped_src_index].rgb;
-                    const uint3 alb_q = (uint3)(saturate(alb) * 255.0f + 0.5f);
-                    gs_albedo_rgb[in_preload_index.x][in_preload_index.y] = alb_q.r | (alb_q.g << 8) | (alb_q.b << 16);
+                    const int2 src = clamp(int2(gid) * int2(RTGI_PRE_BLUR_PREPARE_X, RTGI_PRE_BLUR_PREPARE_Y) - TOTAL_FILTER_REACH + in_idx, int2(0, 0), int2(push.size) - 1);
+                    // Store REAL geometry (depth/position) for every surface pixel, regardless of ray
+                    // count. depth == 0 now means genuine sky ONLY — no-ray surface pixels keep their real
+                    // depth so the inner-quad geometry test below is purely geometric. Consumers that must
+                    // still exclude no-ray pixels (the radiance-blur reduction) re-apply a ray-count mask
+                    // locally so their outputs stay bit-identical.
+                    const float pd = push.attach.view_cam_half_res_depth.get()[src];
+                    const float2 src_uv_gs = (float2(src) + 0.5f) * inv_half_res_render_target_size;
+                    const float3 pp = rtgi_half_res_depth_to_world_space(*camera, src_uv_gs * 2.0f - 1.0f, pd);
+                    gs_quad_pos_depth[in_idx.x][in_idx.y] = float4(pd != 0.0f ? pp : float3(0, 0, 0), pd);
+                    gs_quad_normals_oct[in_idx.x][in_idx.y] = push.attach.view_cam_half_res_normals.get()[src];
                 }
             }
         }
     }
-    GroupMemoryBarrierWithGroupSync(); // preload visible
+    GroupMemoryBarrierWithGroupSync(); // gs_quad_pos_depth + gs_quad_normals_oct fully written
 
-    // gs_albedo_rgb is fully written — center pixel sits at gtid + TOTAL_FILTER_REACH in the 20x20 tile
-    const int2 grad_idx = int2(gtid) + TOTAL_FILTER_REACH;
+    // === Reswizzle thread -> pixel identity so hardware wave quads map to screen 2x2 blocks ===
+    // Threads are laid out linearly x-then-y (group width 8), so a hardware quad (4 consecutive lanes)
+    // spans a 1x4 screen strip. Remap each lane's pixel so its quad becomes a 2x2 screen block: quad lane
+    // bit0 -> screen x offset, bit1 -> screen y offset. This is a bijection over the 8x8 tile, so the
+    // cooperative preload / reduction still cover every cell, and QuadReadAcrossX/Y/Diagonal at the
+    // writeout now move along screen x / y / diagonal. Relies on the driver's x-then-y lane layout —
+    // holds on NVIDIA (8x4 wave) and AMD (8x8 wave); a quad never straddles a wave (it stays within a row).
+    const uint2 gtid = uint2(
+        (gtid_raw.x & 4u) | ((gtid_raw.y & 1u) << 1u) | (gtid_raw.x & 1u),
+        (gtid_raw.y & 6u) | ((gtid_raw.x & 2u) >> 1u));
+    const uint2 dtid = uint2(gid) * uint2(RTGI_PRE_BLUR_PREPARE_X, RTGI_PRE_BLUR_PREPARE_Y) + gtid;
 
-    // Load Pixel Data
+    const uint2 clamped_index = min(dtid.xy, push.size - 1u);      // Can not early out — group barriers below.
+    const int2  grad_idx      = int2(gtid) + TOTAL_FILTER_REACH;   // center pixel in the preload tile
     const float depth = push.attach.view_cam_half_res_depth.get()[clamped_index];
+    const float pixel_width_ws = rtgi_half_res_pixel_width_ws(inv_half_res_render_target_size, camera.near_plane, depth);
+    const float pixel_width_ws_rcp = rcp(pixel_width_ws);
+    const float3 world_position    = gs_quad_pos_depth[grad_idx.x][grad_idx.y].xyz;
+    const float3 pixel_face_normal = uncompress_normal_octahedral_32(LOAD_NORMAL_OCT(grad_idx));
 
-    // const float pixel_samplecnt = push.attach.half_res_samplecnt.get()[clamped_index];
-    const float3 pixel_face_normal = uncompress_normal_octahedral_32(push.attach.view_cam_half_res_normals.get()[clamped_index]);
+    // === Preload 2x2-blurred radiance/rgb into gs_blur_color (geometry-aware) ===
+    // One thread per blur-cell (144 entries ≤ 256-thread WG).
+    // For each 2×2 block: pick the pixel whose depth is closest to the pseudo-median (robust
+    // representative), then only average radiance from pixels that lie on the same surface
+    // (planar distance < 1 pixel). Store the representative vs position and normal so the
+    // per-quad CoV filter can do consistent geometry tests without per-lane divergence.
+    {
+        const uint flat_i = gtid.y * RTGI_PRE_BLUR_PREPARE_X + gtid.x;
+        if (flat_i < uint(GS_RADIANCE_TOTAL))
+        {
+            const int bx = int(flat_i) % GS_RADIANCE_DIM_X;
+            const int by = int(flat_i) / GS_RADIANCE_DIM_X;
+            const int2 src_base = int2(gid) * int2(RTGI_PRE_BLUR_PREPARE_X, RTGI_PRE_BLUR_PREPARE_Y) + int2(bx - QUAD_HALO_CELLS, by - QUAD_HALO_CELLS) * 2;
 
-    // Reconstruct pixel positions based on depth
-    const float pixel_vs_depth = linearise_depth(depth, camera.near_plane);
-    const float2 uv = (float2(clamped_index.xy) + 0.5f) * inv_half_res_render_target_size;
-    const float3 ndc = float3(uv * 2.0f - 1.0f, depth);
-    const float4 world_position_pre_div = mul(camera.inv_view_proj, float4(ndc, 1.0f));
-    const float3 world_position = world_position_pre_div.xyz / world_position_pre_div.w;
-    const float3 vs_position = mul(camera.view, float4(world_position, 1.0f)).xyz;
-    const float3 vs_normal = mul(camera.view, float4(pixel_face_normal, 0.0f)).xyz;
-    const float pixel_ws_size = ws_pixel_size(inv_half_res_render_target_size, camera.near_plane, depth);
-    const float pixel_ws_size_rcp = rcp(pixel_ws_size);
+            // Load all 4 pixels including normals upfront — needed for normal-aware rep selection.
+            float  depths[4];         // folded to 0 for pixels without rays (representative pick)
+            float  depths_real[4];    // real depth, 0 == genuine sky only
+            float3 ws_pos[4];
+            float3 perceptual_rgbs[4];
+            uint   normals_oct[4];
+            float3 normals_ws[4];
+            float  ray_shortness[4]; // ray-length texture now stores mean shortness [0,1] directly
+            float  ray_counts[4];    // rays shot per pixel this frame
+            [unroll]
+            for (int pi = 0; pi < 4; pi++)
+            {
+                const int2 src_idx = clamp(src_base + int2(pi & 1, pi >> 1), int2(0, 0), int2(push.size) - 1);
+                const int2 gs_pi = int2(bx * 2 + (pi & 1), by * 2 + (pi >> 1));
+                const float4 gs_pd = gs_quad_pos_depth[gs_pi.x][gs_pi.y];
+                ray_counts[pi]    = float(push.attach.ray_count_image.get()[src_idx]);
+                // gs_quad_pos_depth holds real depth for no-ray pixels too. `depths` folds pixels without
+                // rays to 0 for the representative pick; the stats are gated by the ray count below.
+                const float pd = ray_counts[pi] > 0.0f ? gs_pd.w : 0.0f;
+                depths[pi] = pd;
+                depths_real[pi] = gs_pd.w;
+                ws_pos[pi] = gs_pd.xyz;
+                normals_oct[pi] = LOAD_NORMAL_OCT(gs_pi);
+                normals_ws[pi]  = uncompress_normal_octahedral_32(normals_oct[pi]);
+                // .rgb = geometric mean of the pixel's rays in log space; .a = mean ray shortness [0,1].
+                // Perceptual radiance is inferred from the log rgb (no dedicated radiance channel).
+                const float4 perceptual_geo = push.attach.perceptual_rgb_shortness.get()[src_idx];
+                perceptual_rgbs[pi]      = perceptual_geo.rgb;
+                ray_shortness[pi]        = perceptual_geo.a;
+            }
 
-    // Geometric mean is used to suppress fireflies
-    float y_mean_geometric_acc = 0.0f;
-    float valid_geometric_mean_samples = 0.0f;
+            // Geometry representative: from the ray pixels when the cell has any, else from any real surface pixel. So a
+            // cell without rays still carries real geometry instead of looking like sky.
+            bool any_rays = false;
+            [unroll]
+            for (int pi = 0; pi < 4; pi++)
+            {
+                any_rays = any_rays || depths[pi] != 0.0f;
+            }
+            int rep_i = any_rays ? quad_downsample_representative(depths) : quad_downsample_representative(depths_real);
 
-    // Variance, ray length and valid footprint samples are used for pre blur filter guiding later
-    float y_mean_acc = 0.0f;
-    float y_variance_acc = 0.0f;
-    float y_max = 0.0f;
+            const float3 rep_normal_ws = normals_ws[rep_i];
+
+            // Accumulate in perceptual (log) space so the blur-cell stores the geometric mean,
+            // not the arithmetic mean — avoids Jensen's inequality bias in firefly ceiling and CoV.
+            float3 rgb_acc     = float3(0.0f, 0.0f, 0.0f);
+            float  radiance_weight = 0.0f;
+            float  rs_acc      = 0.0f;
+            float  rc_acc      = 0.0f;
+            float  diffuse_weight = 0.0f;
+            if (depths_real[rep_i] != 0.0f)
+            {
+                [unroll]
+                for (int pi = 0; pi < 4; pi++)
+                {
+                    const float gw = depths_real[pi] != 0.0f ? calc_similar_surface_weight(pixel_width_ws_rcp, ws_pos[rep_i], rep_normal_ws, ws_pos[pi], normals_ws[pi], 4.0f) : 0.0f;
+                    // Stats only from pixels that shot rays this frame.
+                    const float diffuse_gw = ray_counts[pi] > 0.0f ? gw : 0.0f;
+                    rgb_acc  += perceptual_rgbs[pi]  * diffuse_gw;
+                    radiance_weight += diffuse_gw;
+                    rs_acc += ray_shortness[pi] * diffuse_gw;
+                    rc_acc += ray_counts[pi] * diffuse_gw;
+                    diffuse_weight += diffuse_gw;
+                }
+            }
+            const float3 blur_perceptual_rgb  = radiance_weight > 0.0f ? rgb_acc / radiance_weight : perceptual_rgbs[rep_i];
+            // Perceptual radiance is derived from the (geometry-averaged) perceptual rgb, no separate accumulator.
+            const float  blur_perceptual_radiance = perceptual_radiance_from_rgb(blur_perceptual_rgb);
+            gs_blur_color[bx][by]           = float4(blur_perceptual_rgb, blur_perceptual_radiance);
+            gs_quad_position_depth[bx][by]  = float4(ws_pos[rep_i], depths_real[rep_i]); // real geometry, 0 == sky only
+            gs_quad_normal_ws[bx][by]       = rep_normal_ws;
+            gs_quad_rayshortness[bx][by]    = radiance_weight > 0.0f ? rs_acc / radiance_weight : 0.0f;
+            gs_quad_raycount[bx][by]        = radiance_weight > 0.0f ? rc_acc / radiance_weight : 1.0f;
+            gs_quad_valid[bx][by]           = radiance_weight > 0.0f ? 1.0f : 0.0f;
+        }
+    }
+
+    GroupMemoryBarrierWithGroupSync(); // gs_blur_color, gs_quad_position_depth, gs_quad_normal_ws, gs_quad_rayshortness all visible
+
+    // === Per-pixel quad filter ===
+    // Each pixel independently tests the (2*EXTENT+1)^2 surrounding quads against its own
+    // position/normal. No cooperative partial-sum stage — one barrier instead of two.
+    // Pixels on surface discontinuities within a 2x2 quad now correctly weight neighbours
+    // against their own surface rather than the quad representative's surface.
+    const int2 pixel_quad_id   = int2(gtid) / 2;
+    const int2 pixel_gs_center = pixel_quad_id + int2(QUAD_HALO_CELLS, QUAD_HALO_CELLS);
+
+    float3 perceptual_rgb_acc  = float3(0.0f, 0.0f, 0.0f); // geometry-weighted mean log rgb; radiance derived from it
+    float geo_weight_acc    = 0.0f;
+    // Geometry-weighted rays-shot summed over the RING taps (center taps are added separately via
+    // center_quad_ray_sum_acc). Feeds neighborhood_sample_fitness: a neighborhood with many rays raises
+    // the fitness even when few taps pass the geometry test.
+    float ring_raycount_geo_acc = 0.0f;
     float ray_shortness_acc = 0.0f;
-    float valid_footprint_samples = 0.0f;
-
-    float3 albedo_mean_acc = float3(0.0f, 0.0f, 0.0f);
-
-    // Per-pixel albedo gradient estimation: accumulate |neighbor_alb - center_alb| from groupshared
-    const float3 pp_center_alb = unpack_rgb(gs_albedo_rgb[grad_idx.x][grad_idx.y]);
-    float pp_alb_diff_acc = 0.0f;
-    float pp_alb_diff_count = 0.0f;
-    // Coefficient of variation accumulators (same 3x3 window)
-    float pp_alb_lum_acc = 0.0f;
-    float pp_alb_lum_sq_acc = 0.0f;
-
-    // The raw signal is pre blurredi in a star shape with 5 taps to conserve energy from the firefly filter.
-    float4 star_blurred_diffuse_acc = float4(0,0,0,0);
-    float2 star_blurred_diffuse2_acc = float2(0,0);
-    float star_blurred_weight_acc = 0.0f;
-
-    const float max_visibility_pixel_range = 32.0f * 1.25f; // Should roughly match 1.5x the max denoiser width (currently always around 32.0f).
-    const float max_visibility_raylen = pixel_ws_size * max_visibility_pixel_range;
-
+    // Firefly reference (ceiling) mean — built ONLY from the surrounding quad blur-cells, never from
+    // the center quad. The center pixels are the ones being clamped, so including them would let a
+    // firefly inflate its own ceiling and pass through (worst at low extent where the surround is small).
+    float3 ff_perceptual_rgb_sum   = float3(0.0f, 0.0f, 0.0f);
+    float ff_weight         = 0.0f;
+    float ff_ray_count_sum  = 0.0f; // rays-shot summed over the firefly ring (same taps as ff_*)
+    // Geometry-AWARE firefly reference: same ring taps but weighted by surface similarity (gw), so only
+    // neighbors on the same surface contribute to the ceiling. This is the primary reference; the
+    // unweighted ff_* mean above is only used as a fallback when the footprint drops too low.
+    float3 ff_perceptual_rgb_sum_geo = float3(0.0f, 0.0f, 0.0f);
+    float ff_weight_geo = 0.0f;
+    // Surrounding quads — skip center (qx==0, qy==0), handled at pixel resolution below.
     [unroll]
-    for (int x = -TOTAL_FILTER_REACH; x <= TOTAL_FILTER_REACH; ++x)
+    for (int qy = -RTGI_QUAD_FILTER_EXTENT; qy <= RTGI_QUAD_FILTER_EXTENT; qy++)
     {
         [unroll]
-        for (int y = -TOTAL_FILTER_REACH; y <= TOTAL_FILTER_REACH; ++y)
+        for (int qx = -RTGI_QUAD_FILTER_EXTENT; qx <= RTGI_QUAD_FILTER_EXTENT; qx++)
         {
-            const int2 max_index = push.size - 1;
-            int2 load_idx = int2(x,y) * FILTER_STRIDE + int2(clamped_index);
-            load_idx = flip_oob_index(load_idx, max_index);
+            if (qx == 0 && qy == 0) continue;
+            const int2   sq         = pixel_gs_center + int2(qx, qy) * RTGI_QUAD_FILTER_STRIDE;
+            const float4 sq_vs_data = gs_quad_position_depth[sq.x][sq.y];
+            const float  sq_depth   = sq_vs_data.w;
+            const bool   sq_sky     = sq_depth == 0.0f;
+            const float3 sq_normal_ws = gs_quad_normal_ws[sq.x][sq.y];
+            const float  gw = !sq_sky ? calc_similar_surface_weight( pixel_width_ws_rcp, world_position, pixel_face_normal, sq_vs_data.xyz, sq_normal_ws, 4.0f) : 0.0f;
 
-            const int2 preload_index = src_to_preload_index(load_idx, gid);
-            float4 sample_diffuse = push.attach.diffuse_raw.get()[load_idx];                // preloading via shared mem reduces perf, distribute loading onto multiply hw units
-            float2 sample_diffuse2 = push.attach.diffuse2_raw.get()[load_idx];              // preloading via shared mem reduces perf, distribute loading onto multiply hw units
-            const float sample_ray_length = push.attach.ray_length_image.get()[load_idx];   // preloading via shared mem reduces perf, distribute loading onto multiply hw units
-            const float4 preload_v = gs_sample_value_vs[preload_index.x][preload_index.y];
-            const float3 sample_value_vs = preload_v.xyz;
-            const float sample_depth = preload_v.w;
-            float sample_y = sample_diffuse.w;
-            sample_y = max(sample_y, 1e-3f);          // Values below this start to break float16 precision, have to clamp radiance up to that value as a minimum for statistic analysis.
-            
-            const bool is_sky = sample_depth == 0.0f;
-            if (is_sky)
+            // Validity of this cell (0 / 1): a real surface cell may have no rays.
+            const float  diffuse_valid = gs_quad_valid[sq.x][sq.y];
+            const float  diffuse_gw = gw * diffuse_valid;
+
+            // gs_blur_color is already in log (perceptual) space.
+            const float3 perceptual_rgb  = gs_blur_color[sq.x][sq.y].xyz;
+            perceptual_rgb_acc   += perceptual_rgb  * diffuse_gw;
+            geo_weight_acc    += diffuse_gw;
+            ring_raycount_geo_acc += gs_quad_raycount[sq.x][sq.y] * diffuse_gw;
+            ray_shortness_acc += gs_quad_rayshortness[sq.x][sq.y] * diffuse_gw;
+
+            if (!sq_sky)
             {
-                continue;
-            }
-
-            if (!is_part_of_center_blur(int2(x,y)))
-            {
-                float geometric_mean_acc_value = linear_to_perceptual(sample_y);
-                y_mean_geometric_acc += geometric_mean_acc_value;
-                valid_geometric_mean_samples += 1.0f;
-            }
-
-            if (all(abs(int2(x,y)) <= TOTAL_INNER_FILTER_REACH))
-            {
-                const float GEO_WEIGHT_THRESHOLD = 1.0f * FILTER_STRIDE;
-                const float plane_distance = planar_surface_distance(vs_position, vs_normal, sample_value_vs) * pixel_ws_size_rcp;
-                const float geometric_weight = abs(plane_distance) < 1.0f ? 1.0f : 0.0f;
-
-                if (is_part_of_center_blur(int2(x,y)))
-                {
-                    star_blurred_weight_acc += geometric_weight;
-                    star_blurred_diffuse_acc += geometric_weight * sample_diffuse;
-                    star_blurred_diffuse2_acc += geometric_weight * sample_diffuse2;
-                }
-                
-                y_mean_acc += sample_y * geometric_weight;
-                y_variance_acc += square(sample_y) * geometric_weight;
-                y_max = max(y_max, sample_y) * geometric_weight;
-                // double square the ray shortness (ranges from 0-1) to promote small values in sum. Later we take sqrt(sqrt(acc*weight_sum)) to get a scaled average of ray shortness.
-                ray_shortness_acc += square(square(square(1.0f - min(1.0f, sample_ray_length * rcp(max_visibility_raylen))))) * geometric_weight;
-
-                const float3 sample_albedo = push.attach.view_cam_half_res_albedo.get()[load_idx].rgb;
-                albedo_mean_acc += sample_albedo * geometric_weight;
-
-                valid_footprint_samples += geometric_weight;
-
-                if (geometric_weight > 0.0f)
-                {
-                    const float3 pp_neighbor_alb = unpack_rgb(gs_albedo_rgb[preload_index.x][preload_index.y]);
-                    pp_alb_diff_acc += dot(abs(pp_neighbor_alb - pp_center_alb), (1.0f / 3.0f).xxx);
-                    pp_alb_diff_count += 1.0f;
-                    const float pp_neighbor_lum = dot(pp_neighbor_alb, float3(0.2126f, 0.7152f, 0.1722f));
-                    pp_alb_lum_acc += pp_neighbor_lum;
-                    pp_alb_lum_sq_acc += square(pp_neighbor_lum);
-                }
+                ff_ray_count_sum += gs_quad_raycount[sq.x][sq.y] * diffuse_valid;
+                ff_weight += diffuse_valid;
+                // Geometry-aware reference (primary): weight by surface similarity to the center pixel.
+                ff_perceptual_rgb_sum_geo  += perceptual_rgb * diffuse_gw;
+                ff_weight_geo += diffuse_gw;
+                // Non-geometry-aware reference: unweighted over all valid non-sky ring neighbors (ignores surface
+                // similarity). Genuinely distinct from the geo-aware mean; used as the fallback.
+                ff_perceptual_rgb_sum  += perceptual_rgb * diffuse_valid;
             }
         }
     }
+
+    // Center quad: 4 individual pixel taps at full (non-quad) resolution.
+    // The quad representative may disagree with edge pixels inside the quad — testing the
+    // 4 raw pixels eliminates false inf sentinels at depth discontinuities.
+    // Apply linear_to_perceptual here (raw pixels, unlike gs_blur_color which pre-logs).
+    // center_surface_weight_acc is a PURE geometry membership test: it sums every center-quad tap that
+    // lies on a real surface matching this pixel, whether or not that tap has rays. It drives
+    // pixel_matches_quad. The radiance / fitness accumulators stay gated on ray count so their values are
+    // unchanged from when no-ray pixels were folded to the sky sentinel.
+    float center_surface_weight_acc = 0.0f;
+    float center_quad_ray_sum_acc = 0.0f; // geometry-weighted sum of the quad pixels' ray counts
+    // First center-quad tap (0..3, == quad lane index) that is a valid imposter for THIS pixel: on the same
+    // surface (tap_gw > 0) AND has >= 1 ray. A no-ray pixel adopts this lane's diffuse + firefly factor via
+    // quad ops at the writeout. Per-lane (uses this pixel's own surface test). -1 = none found.
+    int imposter_quad_index = -1;
+    {
+        const int2  center_quad_base = int2(gid) * int2(RTGI_PRE_BLUR_PREPARE_X, RTGI_PRE_BLUR_PREPARE_Y) + pixel_quad_id * 2;
+        [unroll]
+        for (int pi = 0; pi < 4; pi++)
+        {
+            const int2   tap_idx   = clamp(center_quad_base + int2(pi & 1, pi >> 1), int2(0, 0), int2(push.size) - 1);
+            const int2   tap_gs    = int2(pixel_quad_id.x * 2 + (pi & 1), pixel_quad_id.y * 2 + (pi >> 1)) + TOTAL_FILTER_REACH;
+            const float4 tap_pd    = gs_quad_pos_depth[tap_gs.x][tap_gs.y];
+            const float  tap_depth = tap_pd.w;
+            if (tap_depth == 0.0f) continue; // genuine sky only (no-ray surface pixels keep real depth now)
+            const float3 tap_pos_ws = tap_pd.xyz;
+            const float3 tap_nrm_ws  = uncompress_normal_octahedral_32(LOAD_NORMAL_OCT(tap_gs));
+            const float  tap_gw      = calc_similar_surface_weight(pixel_width_ws_rcp, world_position, pixel_face_normal, tap_pos_ws, tap_nrm_ws, 4.0f);
+            // Geometry membership: any same-surface tap counts, no-ray included.
+            center_surface_weight_acc += tap_gw;
+
+            // Radiance / fitness contribution: ONLY from taps that actually have rays, exactly as before
+            // (no-ray taps used to be folded to depth 0 and skipped entirely).
+            const float tap_ray_count = float(push.attach.ray_count_image.get()[tap_idx]);
+            if (tap_ray_count > 0.0f)
+            {
+                // First same-surface, ray-having tap becomes this pixel's imposter (tap_gw > 0 == same surface).
+                if (imposter_quad_index < 0 && tap_gw > 0.0f) imposter_quad_index = pi;
+                // .rgb = geometric mean of the tap pixel's rays in log space; .a = mean ray shortness [0,1].
+                const float4 tap_perceptual_geo = push.attach.perceptual_rgb_shortness.get()[tap_idx];
+                const float3 tap_perceptual_rgb = tap_perceptual_geo.rgb;
+                const float  tap_close   = tap_perceptual_geo.a;
+
+                perceptual_rgb_acc   += tap_perceptual_rgb  * tap_gw;
+                geo_weight_acc    += tap_gw;
+                ray_shortness_acc += tap_close    * tap_gw;
+                // NOTE: center-quad pixels are deliberately NOT added to the firefly reference
+                // (ff_*). The ceiling must be a mean of the *surrounding* neighborhood only — a
+                // pixel must never contribute to the ceiling used to clamp itself.
+                center_quad_ray_sum_acc += tap_ray_count * tap_gw;
+            }
+        }
+    }
+
+    const float3 mean_perceptual_rgb = geo_weight_acc > 0.0f ? perceptual_rgb_acc / geo_weight_acc : float3(0.0f, 0.0f, 0.0f);
+
+    const float  ray_shortness_mean = geo_weight_acc > 0.0f ? ray_shortness_acc / geo_weight_acc : 0.0f;
+    const bool   pixel_matches_quad = center_surface_weight_acc > 0.0f;
+    const float  total_quad_taps = float(QUAD_FILTER_DIM * QUAD_FILTER_DIM - 1 + 4);  // surrounding quads + 4 center pixels
+    const float  neighborhood_raycount_geo = ring_raycount_geo_acc + center_quad_ray_sum_acc;
+    const float  neighborhood_sample_fitness = min(neighborhood_raycount_geo, total_quad_taps) / total_quad_taps;
+    const float  neighborhood_sample_fitness_sharp = min(neighborhood_sample_fitness, 0.25f) * 4.0f;
 
     let rtgi = push.attach.globals->rtgi_settings;
 
-    // --- Footprint Quality ---
-    float footprint_quality = 1.0f;
-    {
-        footprint_quality = valid_footprint_samples * rcp(float(INNER_FILTER_TAPS_TOTAL));
-    }
-
-    // --- Firefly Filter ---
+    // === Firefly Filter ===
     float4 filtered_diffuse;
     float2 filtered_diffuse2;
     float firefly_energy_factor = 1.0f;
-    float y_std_dev;
     {
         const float EPSILON = 1e-8f;
-        const float4 star_blurred_diffuse = star_blurred_diffuse_acc * rcp(star_blurred_weight_acc + EPSILON);
-        const float2 star_blurred_diffuse2 = star_blurred_diffuse2_acc * rcp(star_blurred_weight_acc + EPSILON);
+        // Firefly ceiling reference: geometry-aware neighborhood mean, tightened with the non-geo-aware mean
+        // where the sample fitness is low so a sparse (outlier-dominated) mean can't inflate the ceiling.
+        const bool tighten_ceiling = neighborhood_sample_fitness_sharp < 1.0f;
+        const float3 perceptual_rgb_for_ceiling = firefly_diffuse_ceiling_reference(
+            ff_perceptual_rgb_sum_geo, ff_weight_geo, ff_perceptual_rgb_sum, ff_weight, mean_perceptual_rgb, tighten_ceiling);
+        // Perceptual tolerance: how far (in perceptual / log space) above the neighborhood mean a ray may
+        // reach before it is clamped. It is ADDED to the mean's perceptual rgb and converted back to
+        // linear. Raised by the neighborhood sample fitness (well-sampled neighborhoods admit more energy),
+        // and tightened when the pixel does not match its quad.
+        // Per channel we also SUBTRACT RTGI_CHANNEL_PERCEIVED_BRIGHTNESS_LN (<= 0, 0 for green): red and
+        // blue are perceived dimmer than green, so this gives their ceilings extra headroom — a channel
+        // needs proportionally more linear energy to look as bright.
+        const float perceptual_tolerance = rtgi.firefly_perceptual_tolerance * (pixel_matches_quad ? 1.0f : 0.1f);
+        const float3 base_ceil_rgb = perceptual_to_linear(
+            perceptual_rgb_for_ceiling + perceptual_tolerance);
+        const float base_ceil_merged = dot(base_ceil_rgb, RTGI_CHANNEL_PERCEIVED_BRIGHTNESS);
 
-        if (rtgi.firefly_filter_enabled != 0)
+        // Blend the pixel's rays directly from the ray list (directional SH radiance + CoCg averaged over the
+        // rays, exactly like the old blend pass), hue-preservingly firefly-clamping EACH ray to the ceiling
+        // first when the filter is enabled. This is the SOLE source of the pixel's filtered diffuse, so the
+        // blend pass no longer outputs diffuse/diffuse2.
+        const uint  ray_offset = push.attach.pixel_ray_alloc.get()[clamped_index];
+        const uint  ray_count  = push.attach.ray_count_image.get()[clamped_index];
+        const bool  do_clamp   = rtgi.firefly_filter_enabled != 0;
+        const bool  ff_mono    = rtgi.firefly_clamp_mode == 1;
+        float4 acc_sh   = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float2 acc_cocg = float2(0.0f, 0.0f);
+        float  energy_pre  = 0.0f;
+        float  energy_post = 0.0f;
+#if RTGI_FIREFLY_SIBLING_RAYS
+        // All of the pixel's rays merged into the ceiling reference; each ray removes itself again below.
+        const bool use_siblings = do_clamp && ray_count > 1u;
+        float3 sibling_sum = float3(0.0f, 0.0f, 0.0f);
+        if (use_siblings)
         {
-            filtered_diffuse = star_blurred_diffuse;
-            filtered_diffuse2 = star_blurred_diffuse2;
+            for (uint s = 0u; s < ray_count; ++s)
+            {
+                sibling_sum += linear_to_perceptual_rgb(push.attach.ray_result[ray_offset + s].radiance, push.attach.globals.inv_exposure);
+            }
+            sibling_sum *= RTGI_FIREFLY_SIBLING_RAY_WEIGHT;
         }
-        else
+        // Weight of the OTHER rays as seen by each ray (0 for a single ray -> ring-only ceiling).
+        const float sibling_weight = use_siblings ? float(ray_count - 1u) * RTGI_FIREFLY_SIBLING_RAY_WEIGHT : 0.0f;
+#endif
+        if (ray_count > 0u)
         {
-            filtered_diffuse = push.attach.diffuse_raw.get()[clamped_index];
-            filtered_diffuse2 = push.attach.diffuse2_raw.get()[clamped_index];
+            const float inv_count = 1.0f / float(ray_count);
+            for (uint s = 0u; s < ray_count; ++s)
+            {
+                const RtgiRayResult res = push.attach.ray_result[ray_offset + s];
+                const float3 ray_rgb = res.radiance;
+                float3 clamped = ray_rgb;
+                if (do_clamp)
+                {
+                    float3 ceil_rgb    = base_ceil_rgb;
+                    float  ceil_merged = base_ceil_merged;
+#if RTGI_FIREFLY_SIBLING_RAYS
+                    if (use_siblings)
+                    {
+                        const float3 others_sum = sibling_sum
+                            - linear_to_perceptual_rgb(ray_rgb, push.attach.globals.inv_exposure) * RTGI_FIREFLY_SIBLING_RAY_WEIGHT;
+                        const float3 reference = firefly_diffuse_ceiling_reference(
+                            ff_perceptual_rgb_sum_geo + others_sum, ff_weight_geo + sibling_weight,
+                            ff_perceptual_rgb_sum     + others_sum, ff_weight     + sibling_weight,
+                            mean_perceptual_rgb, tighten_ceiling);
+                        ceil_rgb    = perceptual_to_linear(reference + perceptual_tolerance);
+                        ceil_merged = dot(ceil_rgb, RTGI_CHANNEL_PERCEIVED_BRIGHTNESS);
+                    }
+#endif
+                    const float ray_merged  = dot(ray_rgb, RTGI_CHANNEL_PERCEIVED_BRIGHTNESS);
+                    // Both modes scale ALL channels by one over-exposure ratio (hue-preserving); they only
+                    // differ in how that ratio is derived from the per-channel ceilings:
+                    //   monochrome: merge ray + ceiling into a single perceived-brightness scalar, then take
+                    //               the ratio of the merged values (a single bright channel is diluted by
+                    //               the merge, so it clamps less).
+                    //   rgb:        take the per-channel over-exposure ratios and keep the most conservative
+                    //               (largest), so the single worst channel decides the clamp.
+                    float over;
+                    if (ff_mono)
+                    {
+                        over = (ray_merged / ceil_merged);
+                    }
+                    else
+                    {
+                        const float3 ex = (ray_rgb * RTGI_CHANNEL_PERCEIVED_BRIGHTNESS) / ceil_rgb;
+                        over = max(ex.r, max(ex.g, ex.b));
+                    }
+#if RTGI_FIREFLY_SOFTPLUS_CLAMP
+                    const float clamp_factor = firefly_softplus_clamp_factor(over, RTGI_FIREFLY_SOFTPLUS_SHARPNESS);
+#else
+                    const float clamp_factor = 1.0f / max(over, 1.0f);
+#endif
+                    clamped = ray_rgb * clamp_factor;
+                }
+                const float3 dir = uncompress_normal_octahedral_32(res.packed_dir);
+                float4 sh_y; float2 cocg;
+                radiance_to_y_co_cg_sh(clamped, dir, sh_y, cocg);
+                acc_sh   += sh_y  * inv_count;
+                acc_cocg += cocg  * inv_count;
+                energy_pre  += dot(ray_rgb, float3(1.0f, 1.0f, 1.0f)) * inv_count;
+                energy_post += dot(clamped, float3(1.0f, 1.0f, 1.0f)) * inv_count;
+            }
         }
-
-        const float y_mean = y_mean_acc * rcp(valid_footprint_samples);
-        const float y_variance = (y_variance_acc * rcp(valid_footprint_samples)) - square(y_mean);
-        y_std_dev = sqrt(y_variance);
-
-        const float y_mean_geometric = perceptual_to_linear(y_mean_geometric_acc * rcp(valid_geometric_mean_samples));
-        const float ceiling_factor = max(1.0f,
-            rtgi.firefly_filter_ceiling *
-            (valid_geometric_mean_samples / float(GEOMETRIC_MEAN_TAPS_TOTAL)) *
-            footprint_quality);
-        const float geometric_y_clamp_factor = min((y_mean_geometric * ceiling_factor) / (EPSILON + filtered_diffuse.w), 1.0f);
-
-        if (rtgi.firefly_filter_enabled != 0)
+        filtered_diffuse  = acc_sh;
+        filtered_diffuse2 = acc_cocg;
+        if (do_clamp && rtgi.pre_blur_firefly_energy_compensation_enabled != 0 && all(energy_post > 1e-8f))
         {
-            filtered_diffuse  *= geometric_y_clamp_factor;
-            filtered_diffuse2 *= geometric_y_clamp_factor;
-            firefly_energy_factor = 1.0f / max(1.0f / RTGI_MAX_FIREFLY_FACTOR, geometric_y_clamp_factor);
+            firefly_energy_factor = energy_pre / max(energy_post, 1e-8f);
         }
     }
 
-    // --- Surface Detail ---
-    float surface_detail_guide = 1.0f;
-    if (rtgi.surface_detail_guiding != 0)
+    // --- Ambient occlusion guide ---
+    const float ao_guide = (1.0f - sqrt(ray_shortness_mean));
+
+    // Monochrome (perceptual) radiance derived straight from the perceptual rgb mean — no linear round-trip.
+    const float radiance_mean_perceptual = geo_weight_acc > 0.0f
+        ? perceptual_radiance_from_rgb(mean_perceptual_rgb)
+        : linear_to_perceptual(0.0f, push.attach.globals.inv_exposure);
+
+    // === 2x2 screen-block imposter fill ===
+    // A pixel that matches the quad surface but shot no ray of its own COPIES the diffuse + firefly factor
+    // of imposter_quad_index — the first same-surface, ray-having lane of its 2x2 screen block (picked in
+    // the center-quad loop).
+    //
+    // Purpose: guarantee that every surface pixel the pre-blur samples has at least one ray cast, purely for
+    // the pre-blur's sample efficiency. We deliberately do NOT blur here in the pre-filter — that would
+    // change how the pre-filter collects energy — so this is the minimal fix that keeps the pre-blur well-fed
+    // without doing any filtering ourselves. Without it, the fraction of no-ray taps a pre-blur kernel hits
+    // swings wildly between disoccluded and converged regions when casting < 1 ray-per-pixel, changing the
+    // blur's effectiveness far too much between those areas.
+    //
+    // It MUST be a direct REPLACEMENT, never a blend. A no-ray pixel already carries a valid same-surface
+    // estimate, so copying a neighbor leaves the local mean unchanged and the pre-blur stays energy-conserving
+    // — behaving exactly as it would at >= 1 rpp. Blending would instead sum neighbor contributions into these
+    // fill pixels, inflating the local mean, and the pre-blur would pick that surplus up as extra energy that
+    // brightens the region as the ray rate drops. Copying keeps total energy invariant to how many (or how
+    // few) rays we cast.
+    //
+    // Quad mechanics: the reswizzle made each hardware wave quad exactly this center quad, so quad lane
+    // index == center-quad tap index. Gather the 4 lanes with QuadReadAcross (uniform control flow); cand[k]
+    // is at quad position pi_self ^ k, so the imposter lane is cand[pi_self ^ imposter].
+    bool diffuse_has_value = false;  // own rays or quad imposter (consumed by the quad-pair fill below)
     {
-        const float boost = 1.0f;
-        const float pp_lum_mean = pp_alb_lum_acc / (pp_alb_diff_count + 1e-8f);
-        const float pp_lum_sq_mean = pp_alb_lum_sq_acc / (pp_alb_diff_count + 1e-8f);
-        const float pp_lum_variance = max(0.0f, pp_lum_sq_mean - square(pp_lum_mean));
-        const float pp_lim_std_dev = sqrt(pp_lum_variance);
+        const float4 cand_sh[4]   = { filtered_diffuse, QuadReadAcrossX(filtered_diffuse), QuadReadAcrossY(filtered_diffuse), QuadReadAcrossDiagonal(filtered_diffuse) };
+        const float2 cand_cocg[4] = { filtered_diffuse2, QuadReadAcrossX(filtered_diffuse2), QuadReadAcrossY(filtered_diffuse2), QuadReadAcrossDiagonal(filtered_diffuse2) };
+        const float  cand_ff[4]   = { firefly_energy_factor, QuadReadAcrossX(firefly_energy_factor), QuadReadAcrossY(firefly_energy_factor), QuadReadAcrossDiagonal(firefly_energy_factor) };
 
-        // In practice, the linear covaraince is too localized of a value here. Use sqrt to re-scale the covariance to be less effected by super strong gradients.
-        const float surface_albedo_cv = saturate(boost * (pp_lim_std_dev / max(pp_lum_mean, 0.05f)));
-        surface_detail_guide = 1.0f - sqrt(surface_albedo_cv);
+        const uint pi_self = (gtid.x & 1u) | ((gtid.y & 1u) << 1u); // this lane's position in its quad
+        const uint lane_ray_count = push.attach.ray_count_image.get()[clamped_index];
+        diffuse_has_value = depth != 0.0f && (lane_ray_count > 0u || imposter_quad_index >= 0);
+        if (imposter_quad_index >= 0 && lane_ray_count == 0u)
+        {
+            const uint k       = pi_self ^ uint(imposter_quad_index);
+            filtered_diffuse      = cand_sh[k];
+            filtered_diffuse2     = cand_cocg[k];
+            firefly_energy_factor = cand_ff[k];
+        }
     }
 
-    // --- Raylength Guide ---
-    float raylength_filter_guide = 1.0f;
-    if (rtgi.pre_blur_ray_length_guiding != 0)
+    // === Horizontal quad-pair fill ===
+    // A pixel whose whole 2x2 block got no ray (so the imposter fill above found nothing) copies the
+    // same quad-local pixel of the horizontally paired quad (2 pixels left / right), if that one has a value and
+    // passes a geometry similarity test. Same COPY (never blend) reasoning as the imposter fill, one quad further
+    // out, so sample rates below one ray per quad still feed the pre-blur.
+    // Pairing via wave lanes: threads are laid out x-then-y with group width 8 (lane = gtid_raw.y * 8 + gtid_raw.x)
+    // and the reswizzle above puts bit 1 of a quad's screen x origin in gtid_raw.y bit 0, so flipping it (lane ^ 8)
+    // lands on the quad 2 pixels right / left at the same quad-local position, y unchanged (screen x pairs 0-1 <-> 2-3
+    // and 4-5 <-> 6-7). Pairs stay inside one wave for wave sizes >= 16. All lanes run the shuffles (uniform
+    // control flow, no early outs in this pass).
     {
-        const float ray_shortness_mean = sqrt(sqrt(sqrt(ray_shortness_acc * rcp(valid_footprint_samples))));
-        // For more detailed surfaces the raylength guide is allowed to scale down further.
-        // For very smooth surfaces scaling down too much causes residual noise.
-        const float super_smooth_scale = clamp(surface_detail_guide, 0.0f, 0.25f) * 4.0f;
-        const float min_guide_value = lerp(0.0f, 0.33f, super_smooth_scale);
-        raylength_filter_guide = lerp(1.0f, min_guide_value, ray_shortness_mean);
+        const uint pair_lane = WaveGetLaneIndex() ^ 8u;
+        const float4 pair_diffuse         = WaveReadLaneAt(filtered_diffuse, pair_lane);
+        const float2 pair_diffuse2        = WaveReadLaneAt(filtered_diffuse2, pair_lane);
+        const float  pair_firefly         = WaveReadLaneAt(firefly_energy_factor, pair_lane);
+        const bool   pair_diffuse_valid   = WaveReadLaneAt(diffuse_has_value, pair_lane);
+        const float3 pair_position        = WaveReadLaneAt(world_position, pair_lane);
+        const float3 pair_face_normal     = WaveReadLaneAt(pixel_face_normal, pair_lane);
+
+        const bool needs_diffuse  = depth != 0.0f && !diffuse_has_value && pair_diffuse_valid;
+        if (needs_diffuse)
+        {
+            const bool same_surface = calc_similar_surface_weight(pixel_width_ws_rcp, world_position, pixel_face_normal, pair_position, pair_face_normal, 4.0f) > 0.5f;
+            if (same_surface)
+            {
+                filtered_diffuse      = pair_diffuse;
+                filtered_diffuse2     = pair_diffuse2;
+                firefly_energy_factor = pair_firefly;
+            }
+        }
     }
-
-    // --- Filter Guide ---
-    const float filter_guide = raylength_filter_guide * surface_detail_guide * footprint_quality;
-
-    //debug_image_tile_draw(push.attach.debug_image.get(), 0, dtid, float4(TurboColormap(filter_guide), 2.0f), 2);
 
     push.attach.pre_filtered_diffuse_image.get()[dtid] = filtered_diffuse;
     push.attach.pre_filtered_diffuse2_image.get()[dtid] = filtered_diffuse2;
-    push.attach.firefly_factor_image.get()[dtid] = min(1.0f, firefly_energy_factor * (1.0f / RTGI_MAX_FIREFLY_FACTOR));
-    push.attach.spatial_std_dev_image.get()[dtid] = y_std_dev;
-    push.attach.filter_guide_image.get()[dtid] = filter_guide;
+    push.attach.firefly_factor_image.get()[dtid] = firefly_energy_factor;
+    push.attach.perceptual_radiance_image.get()[dtid] = radiance_mean_perceptual;
+    push.attach.ao_guide_image.get()[dtid] = ao_guide;
+
+    const float debug_alpha = 1.0f + push.attach.globals.settings.debug_visualization_blend;
+    let debug_mode = push.attach.globals.settings.debug_draw_mode;
+    if (debug_mode == DEBUG_DRAW_MODE_RTGI_DIFFUSE_AO_GUIDE)
+    {
+        write_debug_image(dbg, push.attach.globals.settings.debug_visualization_tile, dtid, float4(Heatmap(ao_guide), debug_alpha), 2);
+    }
+    else if (debug_mode == DEBUG_DRAW_MODE_RTGI_DIFFUSE_PERCEPTUAL_MEAN)
+    {
+        write_debug_image(dbg, push.attach.globals.settings.debug_visualization_tile, dtid, float4(perceptual_radiance_colormap(radiance_mean_perceptual, push.attach.globals.exposure), debug_alpha + 1.0f), 2);
+    }
+
 }

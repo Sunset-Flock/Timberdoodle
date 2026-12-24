@@ -1,5 +1,6 @@
 #pragma once
 
+#include <iostream>
 #include <string>
 #include <set>
 #include <daxa/utils/imgui.hpp>
@@ -9,9 +10,10 @@
 
 #include "../shader_shared/geometry.inl"
 #include "../shader_shared/readback.inl"
-#include "../shader_shared/ao.inl"
 
 #include "../gpu_context.hpp"
+#include "pgi/pgi_inspect.hpp"
+#include "graphics_quality.hpp"
 
 struct DynamicMesh
 {
@@ -24,7 +26,7 @@ namespace RenderTimes
 {
     static constexpr inline u32 INVALID_RENDER_TIME_INDEX = ~0u;
 
-    static constexpr inline u32 GROUP_SIZE_MAX = 16;
+    static constexpr inline u32 GROUP_SIZE_MAX = 48;
     static constexpr inline u32 GROUP_COUNT_MAX = 16;
     using TimingName = std::string_view;
     struct GroupNames
@@ -49,13 +51,6 @@ namespace RenderTimes
             },
         },
         GroupNames{
-            "RTAO",
-            {
-                "TRACE",
-                "DENOISE",
-            },
-        },
-        GroupNames{
             "SHADE_OPAQUE",
             {
                 "SHADE_OPAQUE",
@@ -72,6 +67,7 @@ namespace RenderTimes
             {
                 "INVALIDATE_PAGES",
                 "FREE_WRAPPED_PAGES",
+                "FREE_MOVED_LIGHT_PAGES",
                 "MARK_REQUIRED_PAGES",
                 "FIND_FREE_PAGES",
                 "ALLOCATE_PAGES",
@@ -89,21 +85,37 @@ namespace RenderTimes
             "PGI",
             {
                 "TRACE_SHADE_RAYS",
+                "TRACE_INTEGRATE",
                 "PRE_UPDATE_PROBES",
                 "UPDATE_PROBES",
                 "UPDATE_PROBE_TEXELS",
+                "ATLAS_MAINTENANCE",
                 "EVAL_SCREEN_IRRADIANCE",
             },
         },
         GroupNames{
             "RTGI",
             {
+                "GUIDE_PIONEER_TRACE",
+                "GUIDE_RESAMPLE_H",
+                "GUIDE_RESAMPLE_V",
+                "TEMPORAL_REPROJECT",
+                "DISTRIBUTE_RAYS",
                 "TRACE",
+                "SHADE_HITS",
+                "BLEND_RAYS",
                 "PRE_FILTER",
-                "PRE_BLUR",
+                "PRE_BLUR0",
+                "PRE_BLUR1",
+                "PRE_BLUR2",
+                "PRE_BLUR3",
+                "HASH_GRID_QUERY",
+                "HASH_GRID_ALLOCATE",
+                "HASH_GRID_SCATTER",
+                "HASH_GRID_BLEND",
+                "HASH_GRID_DEBUG",
                 "TEMPORAL_ACCUMULATION",
-                "POST_BLUR_VERTICAL",
-                "POST_BLUR_HORIZONTAL",
+                "POST_BLUR_ATROUS",
                 "UPSCALE",
             },
         },
@@ -357,13 +369,38 @@ namespace RenderTimes
     static constexpr inline u32 test = in_group_timing_index<"VISBUFFER", "FIRST_PASS_GEN_HIZ">();
     static constexpr inline u32 test2 = flat_timing_index<"VISBUFFER", "FIRST_PASS_GEN_HIZ">();
 
+    // Index of one timed range (start and end timestamp) within the current frame's range pool.
+    using TimerHandle = u32;
+    static constexpr inline TimerHandle INVALID_TIMER_HANDLE = ~0u;
+    // Max number of timed ranges per frame over all timers. Ranges past this are dropped.
+    static constexpr inline u32 MAX_TIMER_RANGES = 4096;
+
     struct State
     {
+        // Every timer slot owns a linked list of ranges. A slot can be started and ended many times per frame, the ranges are summed on readback.
+        // One set per frame in flight: a version is read back long after it was recorded.
+        struct FrameRanges
+        {
+            std::array<u32, FLAT_TIMINGS_COUNT> slot_head = {};
+            std::array<u32, MAX_TIMER_RANGES> next = {};
+            u32 count = {};
+            bool overflow_reported = {};
+
+            FrameRanges()
+            {
+                slot_head.fill(INVALID_TIMER_HANDLE);
+            }
+        };
+
         bool enable_render_times = {};
         u32 query_version_index = {};
         u32 query_version_count = {};
         f64 time_scale = {};
         daxa::TimelineQueryPool timeline_query_pool = {};
+        std::vector<FrameRanges> frame_ranges = {};
+        // Range that spans several task callbacks (VSM point/spot mesh culling, one callback per mip).
+        TimerHandle point_spot_cull_range = INVALID_TIMER_HANDLE;
+        // Slot had at least one range in the frame that was read back last.
         std::array<bool, FLAT_TIMINGS_COUNT> timer_set = {};
         std::array<f64, FLAT_TIMINGS_COUNT> current_times = {};
         std::array<f64, FLAT_TIMINGS_COUNT> smooth_times = {};
@@ -376,36 +413,57 @@ namespace RenderTimes
         {
             query_version_count = frames_in_flight;
             timeline_query_pool = device.create_timeline_query_pool({
-                .query_count = 2 * FLAT_TIMINGS_COUNT * query_version_count,
+                .query_count = 2 * MAX_TIMER_RANGES * query_version_count,
                 .name = "render times query pool",
             });
+            frame_ranges.resize(query_version_count);
             time_scale = device.properties().limits.timestamp_period;
         }
 
         void readback_render_times(u32 frame_index)
         {
             query_version_index = frame_index % query_version_count;
-            auto const frames_in_flight_query_pool_offset = FLAT_TIMINGS_COUNT * 2 * query_version_index;
-            std::vector<u64> results = timeline_query_pool.get_query_results(frames_in_flight_query_pool_offset, FLAT_TIMINGS_COUNT * 2);
+            auto const & ranges = frame_ranges[query_version_index];
+            std::vector<u64> results = {};
+            if (ranges.count > 0)
+            {
+                results = timeline_query_pool.get_query_results(MAX_TIMER_RANGES * 2 * query_version_index, ranges.count * 2);
+            }
 
             for (u32 i = 0; i < FLAT_TIMINGS_COUNT; ++i)
             {
+                timer_set[i] = ranges.slot_head[i] != INVALID_TIMER_HANDLE;
                 if (!timer_set[i])
                 {
                     current_times[i] = 0;
+                    continue;
                 }
-                // The query results layout:
+                // The query results layout per range:
                 // [0] start timestamp value
                 // [1] start timestamp readyness
                 // [2] end timestamp value
                 // [3] end timestamp readyness
-                f64 start = s_cast<f64>(results[i * 4 + 0]);
-                f64 start_ready = s_cast<f64>(results[i * 4 + 1]);
-                f64 end = s_cast<f64>(results[i * 4 + 2]);
-                f64 end_ready = s_cast<f64>(results[i * 4 + 3]);
-                if (start_ready && end_ready)
+                f64 sum = 0.0;
+                bool all_ready = true;
+                for (u32 range = ranges.slot_head[i]; range != INVALID_TIMER_HANDLE; range = ranges.next[range])
                 {
-                    current_times[i] = (end - start) * time_scale;
+                    f64 start = s_cast<f64>(results[range * 4 + 0]);
+                    f64 start_ready = s_cast<f64>(results[range * 4 + 1]);
+                    f64 end = s_cast<f64>(results[range * 4 + 2]);
+                    f64 end_ready = s_cast<f64>(results[range * 4 + 3]);
+                    if (start_ready && end_ready)
+                    {
+                        sum += (end - start) * time_scale;
+                    }
+                    else
+                    {
+                        all_ready = false;
+                    }
+                }
+                // Keep the previous value while any range is still in flight.
+                if (all_ready)
+                {
+                    current_times[i] = sum;
                 }
             }
             for (u32 i = 0; i < FLAT_TIMINGS_COUNT; ++i)
@@ -443,51 +501,66 @@ namespace RenderTimes
             }
         }
 
-        void write_timestamp(daxa::CommandRecorder & recorder, u32 frame_timestamp)
+        // query_in_version: query index within the current frame's version of the pool.
+        void write_timestamp(daxa::CommandRecorder & recorder, u32 query_in_version)
         {
             if (enable_render_times)
             {
-                auto const query_pool_offset = FLAT_TIMINGS_COUNT * 2 * query_version_index;
+                auto const query_pool_offset = MAX_TIMER_RANGES * 2 * query_version_index;
                 recorder.write_timestamp({
                     .query_pool = timeline_query_pool,
                     .pipeline_stage = daxa::PipelineStageFlagBits::ALL_COMMANDS,
-                    .query_index = frame_timestamp + query_pool_offset,
+                    .query_index = query_in_version + query_pool_offset,
                 });
             }
         }
-        void start_gpu_timer(daxa::CommandRecorder & recorder, u32 render_time_index)
+        // Opens a new range in the slot's list. Pass the returned handle to end_gpu_timer.
+        auto start_gpu_timer(daxa::CommandRecorder & recorder, u32 render_time_index) -> TimerHandle
         {
-            if (render_time_index == INVALID_RENDER_TIME_INDEX)
+            if (render_time_index == INVALID_RENDER_TIME_INDEX || !enable_render_times)
             {
-                return;
+                return INVALID_TIMER_HANDLE;
             }
-            write_timestamp(recorder, render_time_index * 2);
-            timer_set[render_time_index] = true;
+            auto & ranges = frame_ranges[query_version_index];
+            if (ranges.count >= MAX_TIMER_RANGES)
+            {
+                if (!ranges.overflow_reported)
+                {
+                    ranges.overflow_reported = true;
+                    std::cout << fmt::format("[RenderTimes] more than {} timer ranges in one frame, dropping the rest\n", MAX_TIMER_RANGES);
+                }
+                return INVALID_TIMER_HANDLE;
+            }
+            TimerHandle const handle = ranges.count++;
+            ranges.next[handle] = ranges.slot_head[render_time_index];
+            ranges.slot_head[render_time_index] = handle;
+            write_timestamp(recorder, handle * 2);
+            return handle;
         }
-        void end_gpu_timer(daxa::CommandRecorder & recorder, u32 render_time_index)
+        void end_gpu_timer(daxa::CommandRecorder & recorder, TimerHandle handle)
         {
-            if (render_time_index == INVALID_RENDER_TIME_INDEX)
+            if (handle == INVALID_TIMER_HANDLE)
             {
                 return;
             }
-            write_timestamp(recorder, render_time_index * 2 + 1);
+            write_timestamp(recorder, handle * 2 + 1);
         }
         struct ScopedGPUTimer
         {
             daxa::CommandRecorder * recorder = {};
             State * state = {};
-            u32 render_time_index = {};
+            TimerHandle handle = INVALID_TIMER_HANDLE;
 
             ScopedGPUTimer(ScopedGPUTimer const &) = delete;
             ScopedGPUTimer(ScopedGPUTimer &&) = delete;
             ScopedGPUTimer(daxa::CommandRecorder * recorder, u32 render_time_index, State * state)
-                : recorder{recorder}, render_time_index{render_time_index}, state{state}
+                : recorder{recorder}, state{state}
             {
-                state->start_gpu_timer(*recorder, render_time_index);
+                handle = state->start_gpu_timer(*recorder, render_time_index);
             }
             ~ScopedGPUTimer()
             {
-                state->end_gpu_timer(*recorder, render_time_index);
+                state->end_gpu_timer(*recorder, handle);
             }
         };
         auto scoped_gpu_timer(daxa::CommandRecorder & recorder, u32 render_time_index) -> ScopedGPUTimer
@@ -520,19 +593,36 @@ namespace RenderTimes
         }
         void reset_timestamps_for_current_frame(daxa::CommandRecorder & recorder)
         {
-            for (u32 i = 0; i < FLAT_TIMINGS_COUNT; ++i)
-            {
-                timer_set[i] = false;
-            }
-            auto const query_pool_offset = FLAT_TIMINGS_COUNT * 2 * query_version_index;
+            auto & ranges = frame_ranges[query_version_index];
+            ranges.slot_head.fill(INVALID_TIMER_HANDLE);
+            ranges.count = 0;
+            ranges.overflow_reported = false;
+            point_spot_cull_range = INVALID_TIMER_HANDLE;
+            auto const query_pool_offset = MAX_TIMER_RANGES * 2 * query_version_index;
             recorder.reset_timestamps({
                 .query_pool = timeline_query_pool,
                 .start_index = query_pool_offset,
-                .count = FLAT_TIMINGS_COUNT * 2,
+                .count = MAX_TIMER_RANGES * 2,
             });
         }
     };
 }; // namespace RenderTimes
+
+// Renderer owned spot light that follows the main camera.
+// Appended after the scene's spot lights, so it reuses the whole spot light path (light mask, VSM, shading, RTGI).
+struct FlashlightSettings
+{
+    bool enabled = false;
+    f32vec3 color = {1.0f, 0.93f, 0.82f};
+    // Candela, converted to the renderer's spot light units the same way gltf spot lights are.
+    f32 intensity = 20000.0f;
+    f32 range = 60.0f;
+    // Half angles (from the light direction), like the gltf spot light cone angles.
+    f32 inner_cone_angle = glm::radians(12.0f);
+    f32 outer_cone_angle = glm::radians(24.0f);
+    // Camera space offset (x right, y up, z backwards). Without an offset the shadows hide exactly behind their casters.
+    f32vec3 offset = {0.2f, -0.2f, 0.0f};
+};
 
 // Used to store all information used only by the renderer.
 // Shared with task callbacks.
@@ -642,13 +732,29 @@ struct RenderContext
     // Data
     ReadbackValues general_readback;
 
+    PGIInspectState pgi_inspect = {};
+    GraphicsQuality graphics_quality = {};
+
+    // Auto lod bias state, driven by the visbuffer buffer usage readback (see update_auto_lod_bias in renderer.cpp).
+    enum struct LodBiasState
+    {
+        IDLE,       // Usage below the soft limit, bias slowly descends.
+        SPIKE,      // Usage exceeded 100%, bias was raised sharply.
+        RISING,     // Usage above the soft limit and not falling, bias slowly rises.
+        DECREASING, // Usage above the soft limit but already falling, bias held.
+    };
+    static constexpr f32 AUTO_LOD_BIAS_MAX = 8.0f;
+    LodBiasState lod_bias_state = LodBiasState::IDLE;
+    f32 lod_bias_max_usage = 0.0f;
+    f32 lod_bias_prev_max_usage = 0.0f;
+    u32 lod_bias_spike_cooldown = 0;
+
     // Prev Settings
     Settings prev_settings = {};
     SkySettings prev_sky_settings = {};
     VSMSettings prev_vsm_settings = {};
     PGISettings prev_pgi_settings = {};
     LightSettings prev_light_settings = {};
-    AoSettings prev_ao_settings = {};
     RtgiSettings prev_rtgi_settings = {};
     VolumetricSettings prev_volumetric_settings = {};
 
@@ -659,6 +765,11 @@ struct RenderContext
     i32 debug_frustum = {-1};
     bool visualize_point_frustum = {};
     bool visualize_spot_frustum = {};
+
+    FlashlightSettings flashlight = {};
+    // Resolved in prepare_frame. Index into the spot lights this frame, nullopt when off or when all spot light slots are taken.
+    std::optional<u32> flashlight_spot_index = {};
+    GPUSpotLight flashlight_gpu = {};
     bool visualize_clouds_bounds = {};
 
     // TimingName code:

@@ -369,6 +369,9 @@ auto SceneRuntime::update(ThreadPool * thread_pool) -> daxa::ExecutableCommandLi
                     surface_material.emissive_color = std::bit_cast<daxa_f32vec3>(payload.emissive_color);
                     surface_material.double_sided_enabled = payload.double_sided;
                     surface_material.blend_enabled = payload.blend_enabled;
+                    // The importer does not carry the glTF roughness and metalness factors yet.
+                    surface_material.roughness_factor = 1.0f;
+                    surface_material.metalness_factor = 0.0f;
                     return pack_material(MATERIAL_TYPE_SURFACE, surface_material);
                 }
                 else if constexpr (std::is_same_v<T, MaterialManifestEntry::Cloud>)
@@ -404,6 +407,15 @@ auto SceneRuntime::update(ThreadPool * thread_pool) -> daxa::ExecutableCommandLi
     });
 
     return recorder.complete_current_commands();
+}
+
+auto SceneRuntime::is_idle() const -> bool
+{
+    return _inflight_image_streams.empty() &&
+           _inflight_mesh_streams.empty() &&
+           _scene._dirty_texture_indices.empty() &&
+           _scene._dirty_mesh_lod_group_streaming_indices.empty() &&
+           _mesh_as_build_queue.empty();
 }
 
 auto SceneRuntime::create_mesh_acceleration_structures() -> daxa::ExecutableCommandList

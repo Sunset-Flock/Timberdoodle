@@ -32,6 +32,9 @@ struct SceneRuntime
 
     auto create_mesh_acceleration_structures() -> daxa::ExecutableCommandList;
 
+    // Covers streaming and BLAS builds only: cooks still running in the Importer can make it busy again.
+    auto is_idle() const -> bool;
+
 private:
     Scene _scene;
     // Reference to the Application-owned singleton; used to dispatch stream work.

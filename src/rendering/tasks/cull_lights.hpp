@@ -18,7 +18,8 @@ inline auto create_light_mask_volume(daxa::TaskGraph& tg, RenderContext& render_
     });
 }
 
-inline void lights_resolve_settings(RenderGlobalData & render_data)
+// always_enabled_spot_light is kept in the mask even when cull_all_spot_lights is set (used for the flashlight).
+inline void lights_resolve_settings(RenderGlobalData & render_data, std::optional<u32> always_enabled_spot_light = std::nullopt)
 {
     LightSettings& settings = render_data.light_settings;
     settings.mask_volume_cell_size = {
@@ -58,6 +59,13 @@ inline void lights_resolve_settings(RenderGlobalData & render_data)
     {
         settings.spot_light_mask = {};
     }
+    if (always_enabled_spot_light.has_value() && always_enabled_spot_light.value() < settings.spot_light_count)
+    {
+        u32 l = always_enabled_spot_light.value() + settings.first_spot_light_instance;
+        u32 uint_idx = l / 32;
+        u32 bit_idx = l - 32 * uint_idx;
+        (&settings.spot_light_mask.x)[uint_idx] |= (1u << bit_idx);
+    }
 }
 
 inline auto lights_significant_settings_change(LightSettings const & prev, LightSettings const & curr) -> bool
@@ -70,7 +78,7 @@ inline auto lights_significant_settings_change(LightSettings const & prev, Light
 void cull_lights_task(daxa::TaskInterface ti, RenderContext* render_context)
 {
     auto const & AT = CullLightsH::Info::AT;
-    render_context->render_times.start_gpu_timer(ti.recorder, RenderTimes::index<"MISC","CULL_LIGHTS">());
+    auto gpu_timer = render_context->render_times.scoped_gpu_timer(ti.recorder, RenderTimes::index<"MISC","CULL_LIGHTS">());
     ti.recorder.set_pipeline(*render_context->gpu_context->compute_pipelines.at(cull_lights_compile_info().name));
 
     CullLightsPush push = {};
@@ -84,5 +92,4 @@ void cull_lights_task(daxa::TaskInterface ti, RenderContext* render_context)
     auto const y = round_up_div(mask_volume_size.y, CULL_LIGHTS_XYZ);
     auto const z = round_up_div(mask_volume_size.y, CULL_LIGHTS_XYZ);
     ti.recorder.dispatch({x,y,z});
-    render_context->render_times.end_gpu_timer(ti.recorder, RenderTimes::index<"MISC","CULL_LIGHTS">());
 }

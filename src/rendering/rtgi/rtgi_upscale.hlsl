@@ -4,49 +4,52 @@
 
 #include "shader_lib/transform.hlsl"
 #include "shader_lib/misc.hlsl"
-#include "shader_lib/pack_unpack.hlsl"
+#include "shader_lib/color_pack_unpack.hlsl"
+#include "shader_lib/octahedral.hlsl"
 #include "rtgi_shared.hlsl"
+#include "rtgi_hash_grid_shared.hlsl"
+#include "shader_lib/debug.glsl"
 
-[[vk::push_constant]] RtgiUpscaleDiffusePush rtgi_upscale_diffuse_push;
+[[vk::push_constant]] RtgiUpscalePush rtgi_upscale_push;
 
-#define GS_PRELOAD_WIDTH (RTGI_UPSCALE_DIFFUSE_X/2+2)
+// Experimental (settings.upscale_wide_footprint): use the whole 3x3 half-res footprint. The default tent (5/16, 10/16, 1/16 per axis) gives the far
+// side taps almost no weight, so effectively only ~2x2 half-res texels reconstruct a full-res pixel. With this on, the
+// per-axis weights are a Gaussian (sigma RTGI_UPSCALE_WIDE_FOOTPRINT_SIGMA half-res px) of the true distance from the
+// full-res pixel center to each tap center (0.25 / 0.75 / 1.25), normalized to sum 1 -> all 9 taps contribute, more
+// chances to find a matching surface. Still sums to 1, so confidence / fallback thresholds keep their meaning.
+#define RTGI_UPSCALE_WIDE_FOOTPRINT_SIGMA 1.0f
+
+// Diffuse hash grid fallback: below this matched tap weight sum (tent weights sum to 1 for a full match) the diffuse
+// blends linearly towards the pixel's own hash grid cell, fully the cell at no match.
+#define RTGI_UPSCALE_HASH_GRID_FALLBACK_WEIGHT 0.1f
+
+#define GS_PRELOAD_WIDTH (RTGI_UPSCALE_X/2+2)
 groupshared float4 gs_half_diffuse_preload[GS_PRELOAD_WIDTH][GS_PRELOAD_WIDTH];
 groupshared float2 gs_half_diffuse2_preload[GS_PRELOAD_WIDTH][GS_PRELOAD_WIDTH];
 groupshared float4 gs_half_normals_preload[GS_PRELOAD_WIDTH][GS_PRELOAD_WIDTH];
 groupshared float4 gs_half_vs_positions[GS_PRELOAD_WIDTH][GS_PRELOAD_WIDTH];
 groupshared float gs_half_samplecount[GS_PRELOAD_WIDTH][GS_PRELOAD_WIDTH];
-
-__generic<uint N>
-func linear_to_perceptual(vector<float, N> v) -> vector<float, N> 
-{
-    return log(max(v, 0.01f) + 1.0f);
-}
-
-__generic<uint N>
-func perceptual_to_linear(vector<float, N> v) -> vector<float, N> 
-{
-    return exp(v) - 1.0f;
-}
-
-#define RTGI_PERCEPTUAL_EXPONENT 4.0f
-func perceptual_lerp(float a, float b, float v) -> float
-{
-    // return lerp(a, b, v);
-    return perceptual_to_linear(lerp(linear_to_perceptual(a), linear_to_perceptual(b), v));
-    // return pow(lerp(pow(a + 0.000000001f, (1.0f/RTGI_PERCEPTUAL_EXPONENT)), pow(b + 0.000000001f, (1.0f/RTGI_PERCEPTUAL_EXPONENT)), v), RTGI_PERCEPTUAL_EXPONENT);
-}
-func perceptual_lerp(float3 a, float3 b, float v) -> float3
-{
-    // return lerp(a, b, v);
-    return perceptual_to_linear(lerp(linear_to_perceptual(a), linear_to_perceptual(b), v));
-    //return pow(lerp(pow(a + 0.000000001f, (1.0f/RTGI_PERCEPTUAL_EXPONENT)), pow(b + 0.000000001f, (1.0f/RTGI_PERCEPTUAL_EXPONENT)), v), RTGI_PERCEPTUAL_EXPONENT);
-}
+groupshared float3 gs_half_detail_normals[GS_PRELOAD_WIDTH][GS_PRELOAD_WIDTH]; // half-res detail normal (upscale_sharp_weights)
 
 [shader("compute")]
-[numthreads(RTGI_UPSCALE_DIFFUSE_X,RTGI_UPSCALE_DIFFUSE_Y,1)]
-func entry_upscale_diffuse(uint2 dtid : SV_DispatchThreadID, uint in_group_index : SV_GroupIndex, int2 group_id : SV_GroupID, int2 in_group_id : SV_GroupThreadID)
+[numthreads(RTGI_UPSCALE_X,RTGI_UPSCALE_Y,1)]
+func entry_upscale(uint2 dtid : SV_DispatchThreadID, uint in_group_index : SV_GroupIndex, int2 group_id : SV_GroupID, int2 in_group_id : SV_GroupThreadID)
 {
-    let push = rtgi_upscale_diffuse_push;
+    let push = rtgi_upscale_push;
+    let rtgi_settings = push.attach.globals.rtgi_settings;
+
+    // Convergence statistics: the accumulate pass (before this one) summed them.
+    if (all(dtid == uint2(0, 0)))
+    {
+        push.attach.globals.readback.rtgi_convergence_sum = push.attach.ray_counters->convergence_sum;
+        push.attach.globals.readback.rtgi_convergence_pixels = push.attach.ray_counters->convergence_pixels;
+        push.attach.globals.readback.rtgi_revived_pixels = push.attach.ray_counters->revived_pixels;
+        push.attach.globals.readback.rtgi_revived_samples = push.attach.ray_counters->revived_samples;
+        for (uint b = 0u; b < RTGI_CONVERGENCE_BUCKETS; ++b)
+        {
+            push.attach.globals.readback.rtgi_convergence_histogram[b] = push.attach.ray_counters->convergence_histogram[b];
+        }
+    }
 
     // Precalculate constants
     CameraInfo* camera = &push.attach.globals->view_camera;
@@ -84,7 +87,7 @@ func entry_upscale_diffuse(uint2 dtid : SV_DispatchThreadID, uint in_group_index
             Texture2D<float> half_res_depth_tex = push.attach.view_cam_half_res_depth.get();
             Texture2D<uint> half_res_face_normal_tex = push.attach.view_cam_half_res_face_normals.get();
 
-            const int2 group_base_half_index = (group_id * int(RTGI_UPSCALE_DIFFUSE_X/2)) - 1;
+            const int2 group_base_half_index = (group_id * int(RTGI_UPSCALE_X/2)) - 1;
             const int2 preload_index = in_group_id;
             if (all(preload_index < GS_PRELOAD_WIDTH))
             {
@@ -94,15 +97,19 @@ func entry_upscale_diffuse(uint2 dtid : SV_DispatchThreadID, uint in_group_index
                 const float2 cocg = half_res_diffuse2_tex[load_index];
                 gs_half_diffuse_preload[preload_index.x][preload_index.y] = sh_y;
                 gs_half_diffuse2_preload[preload_index.x][preload_index.y] = cocg;
+                gs_half_detail_normals[preload_index.x][preload_index.y] = unpack_normal_roughness_normal(push.attach.half_res_normal_roughness.get()[load_index]);
                 
                 const float3 half_normal = uncompress_normal_octahedral_32(half_res_face_normal_tex[load_index]);
                 gs_half_normals_preload[preload_index.x][preload_index.y] = float4(half_normal, 0.0f);
 
+                if (push.atrous_final != 0)
+                {
+                    gs_half_samplecount[preload_index.x][preload_index.y] = rtgi_unpack_normal_count(push.attach.samplecount_half_res.get()[load_index]);
+                }
+
                 const int2 sample_half_res_idx = load_index;
                 const float2 sample_uv = float2(sample_half_res_idx + 0.5f) * inv_half_res_render_target_size;
-                const float3 sample_ndc = float3(sample_uv * 2.0f - 1.0f, depth);
-                const float4 sample_vs_pre_div = mul(camera.inv_proj, float4(sample_ndc,1.0f));
-                const float3 sample_vs = -sample_vs_pre_div.xyz / sample_vs_pre_div.w;
+                const float3 sample_vs = rtgi_half_res_depth_to_neg_view_space(*camera, sample_uv * 2.0f - 1.0f, depth);
                 gs_half_vs_positions[preload_index.x][preload_index.y] = float4(sample_vs, depth);
             }
             GroupMemoryBarrierWithGroupSync();
@@ -118,7 +125,7 @@ func entry_upscale_diffuse(uint2 dtid : SV_DispatchThreadID, uint in_group_index
             return;
         }
 
-        const float pixel_ws_size_rcp = rcp(ws_pixel_size(inv_half_res_render_target_size, camera.near_plane, pixel_depth));
+        const float pixel_width_ws_rcp = rcp(calc_pixel_width_ws(inv_half_res_render_target_size, camera.near_plane, pixel_depth));
 
         // Tent 3x3 filter the preloaded values
         static const uint TENT_WIDTH = 3;
@@ -127,8 +134,16 @@ func entry_upscale_diffuse(uint2 dtid : SV_DispatchThreadID, uint in_group_index
         // As each pixel is only half the size of a rtgi diffuse pixel, each rtgi diffuse pixel holds exactly 4 screen pixels.
         // We calculate the position of our screen pixel within the rtgi diffuse pixel to get a better sample weighting.
         const uint2 rtgi_subpixel_index = (full_res_pixel_index & 0x1);
-        const float3 tent_weights_x = rtgi_subpixel_index.x == 0 ? TENT_WEIGHTS_LEFT_3 : TENT_WEIGHTS_LEFT_3.zyx;
-        const float3 tent_weights_y = rtgi_subpixel_index.y == 0 ? TENT_WEIGHTS_LEFT_3 : TENT_WEIGHTS_LEFT_3.zyx;
+        float3 weights_left = TENT_WEIGHTS_LEFT_3;
+        if (rtgi_settings.upscale_wide_footprint != 0)
+        {
+            // Distance (half-res px) from a left/top sub-pixel center to the taps at offset -1, 0, +1.
+            static const float3 WIDE_TAP_DISTANCES_LEFT = float3(0.75f, 0.25f, 1.25f);
+            const float3 wide_weights_unnormalized = exp(-square(WIDE_TAP_DISTANCES_LEFT) / (2.0f * square(RTGI_UPSCALE_WIDE_FOOTPRINT_SIGMA)));
+            weights_left = wide_weights_unnormalized / dot(wide_weights_unnormalized, float3(1.0f, 1.0f, 1.0f));
+        }
+        const float3 tent_weights_x = rtgi_subpixel_index.x == 0 ? weights_left : weights_left.zyx;
+        const float3 tent_weights_y = rtgi_subpixel_index.y == 0 ? weights_left : weights_left.zyx;
         float4 acc_diffuse = float4( 0.0f, 0.0f, 0.0f, 0.0f );
         float2 acc_diffuse2 = float2( 0.0f, 0.0f );
         float acc_weight = 0.0f;
@@ -136,6 +151,10 @@ func entry_upscale_diffuse(uint2 dtid : SV_DispatchThreadID, uint in_group_index
         float2 fallback_acc_diffuse2 = float2( 0.0f, 0.0f );
         float fallback_acc_weight = 0.0f;
         float acc_geo_weight = 0.0f;
+        // Final a-trous step (step 1): the diffuse tap weights additionally get the tap's sample count weight (count + 1).
+        // The AO radius scale and the perceptual difference guide of the half-res passes are NOT used here: both are relative to the center
+        // half-res texel and would pull the upscale towards nearest neighbor (blocky, low res look).
+        float acc_diffuse_weight = 0.0f;
         for (int col = 0; col < TENT_WIDTH; col++)
         {
             for (int row = 0; row < TENT_WIDTH; row++)
@@ -155,14 +174,32 @@ func entry_upscale_diffuse(uint2 dtid : SV_DispatchThreadID, uint in_group_index
 
                 // Calculate weights
                 const float tent_weight = tent_weights_x[row] * tent_weights_y[col];
-                const float geometry_weight = (abs(planar_surface_distance(position_vs, pixel_face_normal_vs, sample_vs)) * pixel_ws_size_rcp) < 3.0f;
-                const float normal_weight = square(square(max(0.0f, dot(sample_face_normal, pixel_face_normal))));
-                const float weight = tent_weight * geometry_weight * normal_weight;
+                const float plane_distance_px = abs(calc_plane_distance(position_vs, pixel_face_normal_vs, sample_vs)) * pixel_width_ws_rcp;
+                float geometry_weight = plane_distance_px < 3.0f;
+                float normal_weight = square(square(max(0.0f, dot(sample_face_normal, pixel_face_normal))));
+                float kernel_weight = tent_weight;
+                if (rtgi_settings.upscale_sharp_weights != 0)
+                {
+                    // Nearest taps dominate, mismatching planes fade out smoothly, normal map detail separates texels.
+                    kernel_weight = square(tent_weight);
+                    geometry_weight = geometry_weight * exp(-0.5f * square(plane_distance_px));
+                    const float3 sample_detail_normal = gs_half_detail_normals[sample_gs_index.x][sample_gs_index.y];
+                    normal_weight *= square(square(saturate(dot(sample_detail_normal, pixel_detail_normal))));
+                }
+                const float weight = kernel_weight * geometry_weight * normal_weight;
+
+                // Diffuse weight of the final a-trous step: the upscale weight times the a-trous guides.
+                float diffuse_weight = weight;
+                if (push.atrous_final != 0)
+                {
+                    diffuse_weight *= gs_half_samplecount[sample_gs_index.x][sample_gs_index.y] + 1.0f;
+                }
 
                 if (sample_depth != 0.0f)
                 {
-                    acc_diffuse += weight * sample_sh_y;
-                    acc_diffuse2 += weight * sample_cocg;
+                    acc_diffuse += diffuse_weight * sample_sh_y;
+                    acc_diffuse2 += diffuse_weight * sample_cocg;
+                    acc_diffuse_weight += diffuse_weight;
                     acc_weight += weight;
                     acc_geo_weight += geometry_weight;
 
@@ -179,25 +216,44 @@ func entry_upscale_diffuse(uint2 dtid : SV_DispatchThreadID, uint in_group_index
         // Write upscaled diffuse:
         float4 upscaled_sh_y = float4( 0.0f, 0.0f, 0.0f, 0.0f );
         float2 upscaled_cocg = float2( 0.0f, 0.0f );
-        if (acc_weight >= 1.0f || 1)
+        // Only fall back when NO half-res tap matched this full-res pixel's surface (e.g. thin geometry that
+        // does not exist at half res). Normalizing a zero weight sum would otherwise output black.
+        if (acc_weight > 1e-5f)
         {
-            upscaled_sh_y = acc_diffuse * rcp(acc_weight + 0.0000001f);
-            upscaled_cocg = acc_diffuse2 * rcp(acc_weight + 0.0000001f);
+            // With the a-trous guides the diffuse weights have their own sum (the sample counts scale them), fall back to the plain upscale weights if the guides killed all of them.
+            const bool use_diffuse_weight_sum = push.atrous_final != 0 && acc_diffuse_weight > 1e-8f;
+            upscaled_sh_y = use_diffuse_weight_sum ? acc_diffuse * rcp(acc_diffuse_weight) : acc_diffuse * rcp(acc_weight + 0.0000001f);
+            upscaled_cocg = use_diffuse_weight_sum ? acc_diffuse2 * rcp(acc_diffuse_weight) : acc_diffuse2 * rcp(acc_weight + 0.0000001f);
         }
         else
         {
             upscaled_sh_y = fallback_acc_diffuse * rcp(fallback_acc_weight + 0.0000001f);
             upscaled_cocg = fallback_acc_diffuse2 * rcp(fallback_acc_weight + 0.0000001f);
         }
+        // Diffuse hash grid fallback: weakly matched pixels (matched weight below RTGI_UPSCALE_HASH_GRID_FALLBACK_WEIGHT)
+        // blend towards the hash grid cell at their own full-res position (same key math as the half-res query, no
+        // insert); unmatched pixels take the cell fully.
+        const float grid_trust = saturate(acc_weight / RTGI_UPSCALE_HASH_GRID_FALLBACK_WEIGHT);
+        if (grid_trust < 1.0f && rtgi_settings.upscale_enabled && rtgi_settings.hash_grid_enabled != 0 && uint64_t(push.attach.hash_grid) != 0)
+        {
+            const float3 grid_position_ws = linear_depth_to_world_space(*camera, ndc.xy, camera.near_plane / pixel_depth); // infinite reversed-Z
+            const RtgiHashGridKey key = rtgi_hash_grid_make_key(grid_position_ws, pixel_face_normal, camera.position,
+                rtgi_hash_grid_pixel_width_per_distance(inv_half_res_render_target_size.y), rtgi_settings);
+            const uint cell_index = rtgi_hash_grid_find(push.attach.hash_grid, key);
+            if (cell_index != RTGI_HASH_GRID_INVALID_CELL && push.attach.hash_grid[cell_index].sample_count > 0.0f)
+            {
+                upscaled_sh_y = lerp(push.attach.hash_grid[cell_index].sh_y, upscaled_sh_y, grid_trust);
+                upscaled_cocg = lerp(push.attach.hash_grid[cell_index].cocg, upscaled_cocg, grid_trust);
+            }
+        }
 
-        if (!push.attach.globals.rtgi_settings.upscale_enabled)
+        if (!rtgi_settings.upscale_enabled)
         {
             const int2 sample_gs_index = in_group_id/2 + int2(1,1);
             upscaled_sh_y = gs_half_diffuse_preload[sample_gs_index.x][sample_gs_index.y];
             upscaled_cocg = gs_half_diffuse2_preload[sample_gs_index.x][sample_gs_index.y];
         }
-
-        if (push.attach.globals.rtgi_settings.sh_resolve_enabled)
+        if (rtgi_settings.sh_resolve_enabled)
         {
             upscaled_diffuse = sh_resolve_diffuse(upscaled_sh_y, upscaled_cocg, pixel_detail_normal);
         }
@@ -207,5 +263,5 @@ func entry_upscale_diffuse(uint2 dtid : SV_DispatchThreadID, uint in_group_index
         }
     }
 
-    push.attach.diffuse_resolved.get()[dtid] = float4((upscaled_diffuse) / VALUE_MULTIPLIER, 1.0f);
+    push.attach.diffuse_resolved.get()[dtid] = float4((upscaled_diffuse) / RTGI_RADIANCE_SCALE, 1.0f);
 }

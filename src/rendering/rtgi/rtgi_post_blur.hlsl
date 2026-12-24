@@ -6,146 +6,203 @@
 #include "shader_lib/misc.hlsl"
 #include "rtgi_shared.hlsl"
 
-[[vk::push_constant]] RtgiPostBlurPush rtgi_post_blur_push;
+[[vk::push_constant]] RtgiAtrousPostBlurPush rtgi_atrous_post_blur_push;
 
-static const int BLUR_STRIDE = 2;
-static const int MAX_BLUR_WIDTH = 8;
-static const int PRELAOD_WIDTH = RTGI_POST_BLUR_X + (MAX_BLUR_WIDTH * BLUR_STRIDE) * 2;
+// DESIGN NOTE (idea, not implemented): run the WIDEST a-trous passes BEFORE the temporal accumulate, in place of the adaptive pre-blur.
+//
+// How it came up:
+//   - The pre-blur (rtgi_pre_blur.hlsl) is already something like a wide a-trous: a big spatial low pass on the raw, noisy ray result, before temporal.
+//   - Its weak spot: it picks 8 random Poisson taps per pixel. At a wide radius every pixel gets a different sparse tap set, so it is noisy and it cannot
+//     resolve wide areas consistently. This shows on disocclusions, where the history is empty and the pre-blur is all there is.
+//   - An a-trous pass is deterministic: the same footprint everywhere, no per pixel random tap set. The wide taps do not have that problem, so a fully
+//     disoccluded area comes out smooth immediately.
+//
+// Benefits:
+//   - Disocclusions are smooth at once (see above).
+//   - Variance guiding (future): for the WIDE passes a SPATIAL variance is enough, each pixel pools many neighbors, so no temporal variance is needed.
+//     The per pixel ray count is known, the variance of the mean is sigma^2 / n. Only the finer a-trous passes and the upscale pass (after the temporal
+//     accumulate) use the sharp TEMPORAL variance.
+//   - The small tap jitter of the wide passes (rtgi_settings.post_blur_atrous_jitter) jiggles the result a little. Before the temporal accumulate that is
+//     averaged out by the temporal accumulation: the jiggle is a free spatial dither of the wide kernels, the same trick the pre-blur uses with its
+//     per frame disc rotation.
+//
+// Risks / things to port when this is done:
+//   - A blur before the temporal accumulate is baked into the history: the history converges to the BLURRED signal, later passes cannot bring the detail
+//     back (a blur after the temporal only touches the output). The pre-blur has this already. REPLACE the pre-blur, do not add on top of it.
+//     Idea: gate the wide passes by the reprojected history count (wide on disocclusions, skipped where the history is converged): fixes the baked-in blur and saves time.
+//   - Raw 1 ray input: no luminance guide (unreliable), geometry / normal / depth / AO guide + ray count tap weights only.
+//   - Port from the pre-blur: firefly energy compensation (weight on iteration 0), AO radius guide, ray count tap weights.
+//   - The temporal accumulate assumes a 1 sample input. After a wide pass the input variance is much lower, it may blend too conservatively (lag):
+//     it needs the effective sample count of the input.
+//   - The FINE a-trous passes stay AFTER the temporal accumulate on purpose: a spatial pass after the temporal hides disocclusion streaking
+//     (slight brightness / tint differences between the fresh and the reprojected pixels). Only the widest passes move before it.
+//   - TRIED and REMOVED: a setting ("Atrous Passes Before Temporal") that ran the widest N passes before the temporal accumulate. Result: the pre temporal result was not
+//     smooth and disocclusions showed strong splodges (also with the guides off, with the pre blur off). Why, as far as understood:
+//       * the post temporal wide passes weight taps by the sample count, so they FILL a disoccluded strip from the converged neighbors (inpainting from smooth history);
+//         before the temporal there is no converged data, only raw noise.
+//       * a wide low pass of raw white noise makes LOW FREQUENCY noise (blobs the size of the kernel): the narrow passes after it cannot remove it, the temporal only slowly.
+//       * the post passes are recomputed every frame (a bad pixel costs one frame), the pre passes are accumulated into the history.
+//       * the low weight fallback of the pass (lerp back to the raw pixel when the tap weight sum is below 2) assumes count weights >= 1: with the counts of fresh pixels
+//         (0) at least half of the raw pixel survived.
+//     Idea instead: initialize disoccluded pixels from the converged neighbors' history (like the hash grid revive).
+//   - Plan (original): setting for the number of pre-temporal a-trous passes + pre-blur switchable off (A/B), reuse entry_atrous with the same head, keep step 4 and
+//     finer after the temporal and the merged finest step in the upscale pass.
 
 // groupshared float gs_depth_preload[PRELAOD_WIDTH][RTGI_POST_BLUR_X];
 // groupshared float4 gs_diffuse_preload[PRELAOD_WIDTH][RTGI_POST_BLUR_X];
 // groupshared float2 gs_diffuse2_preload[PRELAOD_WIDTH][RTGI_POST_BLUR_X];
 
+// Sparse far taps (see rtgi.inl): the 4 taps are weighted by an equal share of the 8 ring taps' total weight (0.75).
+static const float2 RTGI_ATROUS_MSAA4_PATTERN[4] = { float2(-0.125f, -0.375f), float2(0.375f, -0.125f), float2(-0.375f, 0.125f), float2(0.125f, 0.375f) };
+
+// Taps whose weight is below this before the color / guide fetches are skipped without loading them.
+#define RTGI_ATROUS_MIN_TAP_WEIGHT 1e-4f
+// The callback dispatches with a square block size (dispatch_image_relative uses one block size for x and y), so the group must be square.
 [shader("compute")]
-[numthreads(RTGI_POST_BLUR_X,RTGI_POST_BLUR_Y,1)]
-func entry_post_blur(uint2 dtid : SV_DispatchThreadID)
+[numthreads(RTGI_POST_BLUR_X, RTGI_POST_BLUR_X, 1)]
+func entry_atrous_post_blur(uint2 dtid : SV_DispatchThreadID)
 {
-    let push = rtgi_post_blur_push;
+    let push = rtgi_atrous_post_blur_push;
+    let rtgi_settings = push.attach.globals.rtgi_settings;
+
+    const CameraInfo camera = push.attach.globals->view_camera;
+    const float2 half_res_size = push.attach.globals.settings.render_target_size.xy >> 1;
+    const float2 inv_half_res_size = rcp(half_res_size);
+    const uint2 pixel_index = dtid;
+
+    // Jitter amplitude in texels, 0 when jitter is off: the jitter is multiplied by it, the setting is read once.
+    const float jitter_amplitude = rtgi_settings.post_blur_atrous_jitter != 0 ? RTGI_ATROUS_TAP_JITTER_AMPLITUDE * float(push.step_size) : 0.0f;
+    const bool sparse_taps_enabled = rtgi_settings.post_blur_atrous_sparse_taps != 0;
 
     if (any(dtid.xy >= push.size))
-    {
         return;
-    }
 
-    // Load and precalculate constants
-    const CameraInfo camera = push.attach.globals->view_camera;
-    const float2 half_res_render_target_size = push.attach.globals.settings.render_target_size.xy >> 1;
-    const float2 inv_half_res_render_target_size = rcp(half_res_render_target_size);
-    const uint2 halfres_pixel_index = dtid;
+    const PixelData pixel = calc_pixel_data(dtid, inv_half_res_size, camera, push.attach.view_cam_half_res_depth.get(), push.attach.view_cam_half_res_face_normals.get());
+    const float pixel_width_ws = rtgi_half_res_pixel_width_ws(inv_half_res_size, camera.near_plane, pixel.depth_vs);
+    const float pixel_width_ws_rcp = rcp(pixel_width_ws);
 
-    // Load half res depth, normal and sample count
-    const float pixel_depth = push.attach.view_cam_half_res_depth.get()[halfres_pixel_index];
-    const float pixel_vs_depth = linearise_depth(pixel_depth, camera.near_plane);
-    const float pixel_samplecnt = push.attach.rtgi_sample_count.get()[halfres_pixel_index];
-    const float3 pixel_face_normal = uncompress_normal_octahedral_32(push.attach.view_cam_half_res_face_normals.get()[halfres_pixel_index]);
-
-    if (pixel_depth == 0.0f)
-    {
+    if (pixel.depth_vs == 0.0f)
         return;
-    }
-    
-    // reconstruct pixel positions based on depth
-    const float2 uv = (float2(dtid.xy) + 0.5f) * inv_half_res_render_target_size;
-    const float3 ndc = float3(uv * 2.0f - 1.0f, pixel_depth);
-    const float4 world_position_pre_div = mul(camera.inv_view_proj, float4(ndc, 1.0f));
-    const float3 world_position = world_position_pre_div.xyz / world_position_pre_div.w;
-    const float3 vs_position = mul(camera.view, float4(world_position, 1.0f)).xyz;
-    const float3 vs_normal = mul(camera.view, float4(pixel_face_normal, 0.0f)).xyz;
 
-    // Sample disc around normal
-    const float pixel_ws_size = inv_half_res_render_target_size.y * camera.near_plane * rcp(pixel_depth + 0.000000001f);
+    const float pixel_samplecnt = rtgi_unpack_normal_count(push.attach.rtgi_sample_count.get()[pixel_index]);
 
-    float px_size = ws_pixel_size(inv_half_res_render_target_size, camera.near_plane, pixel_depth);
-    float px_size_radius_scale = 1.0f / (px_size * 25.0f);
+    const float temporal_stability_scale = rtgi_settings.post_blur_disocclusion_blur_enabled ? 1.0f - square(saturate(pixel_samplecnt * rcp(16.0f))) : 0.0f;
+    const float ao_guide    = push.attach.ao_guide_image.get()[dtid];
 
-    // We want the kernel to align with the surface, 
-    // but on shallow angles we would loose too much pixel footprint, 
-    // so we bias the normal to face the camera more.
-    const float ss_gradient_view_bias = 0.1f;
-    const float3 biased_vs_normal = lerp(vs_normal, float3(0,0,1), ss_gradient_view_bias);
-    const float2 ss_gradient = float2(
-        sin(acos(biased_vs_normal.x)),
-        sin(acos(biased_vs_normal.y)),
-    ) * inv_half_res_render_target_size;
+    // Ambient occlusion guide is calibrated for the pre blur that has a radius of 64, we take the lowest 25% of the guide as that rouughly matches our range here of 8-16 pixels.
+    const float ao_guide_radius_scale = min(0.25f, rtgi_settings.post_blur_ao_guiding ? lerp(rtgi_settings.post_blur_ao_guide_floor, 1.0f, ao_guide) : 1.0f) * 4.0f;
+    // Temporal stability pushes toward full blur when sample count is low (disocclusion)
+    const float effective_ao_guide_radius_scale = lerp(ao_guide_radius_scale, 1.0f, temporal_stability_scale);
 
-    float valid_sample_count = 0.0f;
+    const float pixel_perceptual_radiance_atrous = push.attach.temporal_perceptual_radiance.get()[pixel_index];
+
+    const float sample_count_ramp = rtgi_settings.max_temporal_samples * 0.1f;
+    const float guide_ramp = saturate((pixel_samplecnt - sample_count_ramp) / max(sample_count_ramp, 1.0f));
+
     float weight_accum = 0.0f;
-    float4 blurred_accum = float4( 0.0f, 0.0f, 0.0f, 0.0f );
-    float2 blurred_accum2 = float2( 0.0f, 0.0f );
+    float4 diffuse_accum = float4(0, 0, 0, 0);
+    float2 diffuse2_accum = float2(0, 0);
 
-    const float max_sample_count = push.attach.globals.rtgi_settings.history_frames;
+    // Per pixel, per pass, per frame seed for the tap jitter.
+    rand_seed(dtid.x * 9629u + dtid.y * 10069u + uint(push.step_size) * 1743216u + (rtgi_settings.animate_noise ? uint(push.attach.globals.trunk_flt_frame_index) * 257u : 0u));
 
-    const float temporal_stability_scale = 1.0f - saturate(pixel_samplecnt * rcp(12.0f));
-    const float filter_guide = push.attach.filter_guide_image.get()[dtid.xy];
-    const float blur_scale = lerp(filter_guide, 1.0f, temporal_stability_scale);
+    const bool sparse_taps = sparse_taps_enabled && push.step_size >= RTGI_ATROUS_SPARSE_TAPS_MIN_STEP;
+    const int tap_count = sparse_taps ? 5 : 9;
 
-    const int filter_width = int(lerp(1.0f, MAX_BLUR_WIDTH, blur_scale));
-
-    const float pixel_y = push.attach.rtgi_diffuse_before.get()[dtid.xy].w;
-    // statistics_image: .x=fast_mean .y=fast_rel_var .z=slow_mean .w=slow_rel_var
-    const float4 pixel_statistics = push.attach.statistics_image.get()[dtid.xy];
-    const float slow_relative_std_dev = sqrt(pixel_statistics.w);
-
-    for (int i = -filter_width; i <= filter_width; ++i)
+    for (int tap = 0; tap < tap_count; ++tap)
     {
-        int2 xy = push.pass == 0 ? int2(0, i) : int2(i, 0);
-
-        const float2 sample_ndc = ndc.xy + float2(xy) * inv_half_res_render_target_size * 2 * BLUR_STRIDE;
-        const int2 sample_index = clamp(int2(dtid.xy) + xy * BLUR_STRIDE, int2(0, 0), int2(push.size - 1));
-        
-        // if (all(dtid.xy == half_res_render_target_size/2))
-        // {
-        //     push.attach.debug_image.get()[sample_index] = float4(1,0,0,1);
-        // }
-
-        // Load sample data
-        const float4 sample_sh_y = push.attach.rtgi_diffuse_before.get()[sample_index];
-        const float2 sample_cocg = push.attach.rtgi_diffuse2_before.get()[sample_index].rg;
-        const float3 sample_value_normal = uncompress_normal_octahedral_32(push.attach.view_cam_half_res_face_normals.get()[sample_index]);
-        const float sample_value_samplecnt = push.attach.rtgi_sample_count.get()[sample_index];
-        const float sample_value_depth = push.attach.view_cam_half_res_depth.get()[sample_index];
-        const float3 sample_value_ndc = float3(sample_ndc, sample_value_depth);
-        const float4 sample_value_vs_pre_div = mul(camera.inv_proj, float4(sample_value_ndc, 1.0f));
-        const float3 sample_value_vs = sample_value_vs_pre_div.xyz * rcp(sample_value_vs_pre_div.w);
-
-        // Calculate validity weights
-        const float geometric_weight = planar_surface_weight(inv_half_res_render_target_size, camera.near_plane, pixel_depth, vs_position, vs_normal, sample_value_vs);
-        const float normal_weight = normal_similarity_weight(pixel_face_normal, sample_value_normal);
-        const float gauss_weight = get_gaussian_weight(float(abs(i))/float(filter_width));
-        const float sample_count_weight = (sample_value_samplecnt + 1); // hides disocclusion flicker
-
-        // One-sided luminance clamp: samples darker than center pass freely (valid shadows),
-        // samples brighter than center are penalized — prevents bright background from bleeding
-        // into darker foreground without penalising shadowed foreground samples.
-        const float brightness_excess = max(0.0f, sample_sh_y.w - pixel_y) / (pixel_y + 1e-4f);
-        const float one_sided_luminance_weight = push.attach.globals.rtgi_settings.post_blur_variance_guiding ?
-            exp(-brightness_excess / (4.0f * slow_relative_std_dev + 1e-4f)) : 1.0f;
-
-        const float weight = geometric_weight * normal_weight * gauss_weight * sample_count_weight * one_sided_luminance_weight;
-        
-        // Sky pixels contain garbage, prevent writing anything that involved them in calculations.
-        const bool is_sky = sample_value_depth == 0.0f;
-        if (!is_sky)
         {
-            // Accumulate blurred diffuse
+            // Tap 0 of the sparse pattern is the center, the dense pattern is the 3x3 grid (tap 4 is the center).
+            int2 tap_offset;
+            float tap_gauss;
+            bool is_center;
+            if (sparse_taps)
+            {
+                is_center = tap == 0;
+                tap_offset = is_center ? int2(0, 0) : int2(round(RTGI_ATROUS_MSAA4_PATTERN[max(tap - 1, 0)] * (RTGI_ATROUS_SPARSE_PATTERN_SCALE * float(push.step_size))));
+                tap_gauss = is_center ? 0.25f : 0.1875f;
+            }
+            else
+            {
+                const int dx = tap % 3 - 1;
+                const int dy = tap / 3 - 1;
+                is_center = dx == 0 && dy == 0;
+                tap_offset = int2(dx, dy) * push.step_size;
+                // 3x3 separable Gaussian: [0.25, 0.5, 0.25] per axis.
+                tap_gauss = (dx == 0 ? 0.5f : 0.25f) * (dy == 0 ? 0.5f : 0.25f);
+            }
+
+            // Tap jitter of up to +-0.25 * step_size texels, rounded to whole texels:
+            // step 1 and 2 round to 0 (no effect), from step 4 (third pass) on taps move by up to 1 texel and so on.
+            // Center tap stays put.
+            int2 tap_jitter = int2(0, 0);
+            if (!is_center)
+            {
+                tap_jitter = int2(round((float2(rand(), rand()) * 2.0f - 1.0f) * jitter_amplitude));
+            }
+            const int2 raw_index = int2(pixel_index) + tap_offset + tap_jitter;
+            // Out-of-bounds taps contribute nothing.
+            const bool out_of_bounds = any(raw_index < int2(0, 0)) || any(raw_index >= int2(push.size));
+            if (out_of_bounds)
+            {
+                continue;
+            }
+            const uint2 sample_index = uint2(raw_index);
+
+            const PixelData sample = calc_pixel_data(sample_index, inv_half_res_size, camera, push.attach.view_cam_half_res_depth.get(), push.attach.view_cam_half_res_face_normals.get());
+            if (sample.depth_vs == 0.0f)
+            {
+                continue;
+            }
+
+            const float geometric_weight = calc_similar_surface_weight(pixel_width_ws_rcp, pixel.position_ws, pixel.normal_ws, sample.position_ws, sample.normal_ws);
+            if (geometric_weight < RTGI_ATROUS_MIN_TAP_WEIGHT)
+            {
+                continue;
+            }
+            const float normal_weight = calc_similar_normal_weight(pixel.normal_ws, sample.normal_ws);
+
+            // Geometric guide scales down non-center tap contributions.
+            const float geometric_factor = is_center ? 1.0f : effective_ao_guide_radius_scale;
+            const float gauss_weight = tap_gauss * geometric_factor;
+
+            // The remaining factors (count weight >= 1, guide weight <= 1) cannot lift a tiny weight, skip the color fetches.
+            if (geometric_weight * normal_weight * gauss_weight < RTGI_ATROUS_MIN_TAP_WEIGHT)
+            {
+                continue;
+            }
+
+            const float4 sample_sh_y = push.attach.rtgi_diffuse_before.get()[sample_index];
+            const float2 sample_cocg = push.attach.rtgi_diffuse2_before.get()[sample_index].rg;
+            const float sample_samplecnt = rtgi_unpack_normal_count(push.attach.rtgi_sample_count.get()[sample_index]);
+            const float sample_count_weight = sample_samplecnt + 1.0f;
+
+            float extra_weight = 1.0f;
+            if (!is_center)
+            {
+                float raw_weight = 1.0f;
+                if (rtgi_settings.post_blur_perceptual_difference_guiding)
+                {
+                    const float sample_perceptual_radiance = push.attach.temporal_perceptual_radiance.get()[sample_index];
+                    raw_weight = calc_perceptual_difference_weight(pixel_perceptual_radiance_atrous, sample_perceptual_radiance, rtgi_settings.post_blur_perceptual_radiance_guide_tolerance);
+                }
+                extra_weight = lerp(1.0f, raw_weight, guide_ramp);
+            }
+
+            const float weight = geometric_weight * normal_weight * gauss_weight * sample_count_weight * extra_weight;
+
             weight_accum += weight;
-            blurred_accum += weight * sample_sh_y;
-            blurred_accum2 += weight * sample_cocg;
-            valid_sample_count += geometric_weight > 0.0f;
+            diffuse_accum += weight * sample_sh_y;
+            diffuse2_accum += weight * sample_cocg;
         }
     }
 
-    // Calculate blurred diffuse and fallback blending
-    // Some pixels find nearly no suitable spacial samples,
-    // if less than 1/4th of the samples matter, we start to fallback to the original diffuse
-    const float low_weight_fallback_blend = max(0.0f, 1.0f - (weight_accum / (RTGI_SPATIAL_FILTER_SAMPLES/4.0f))); 
-    const float4 blurry_sh_y = blurred_accum * rcp(weight_accum + 0.0001f);
-    const float2 blurry_cocg = blurred_accum2 * rcp(weight_accum + 0.0001f);
-    const float4 pixel_sh_y = push.attach.rtgi_diffuse_before.get()[halfres_pixel_index];
-    const float2 pixel_cocg = push.attach.rtgi_diffuse2_before.get()[halfres_pixel_index].rg;
-    const float4 blurred_sh_y = lerp(blurry_sh_y, pixel_sh_y, low_weight_fallback_blend);
-    const float2 blurred_cocg = lerp(blurry_cocg, pixel_cocg, low_weight_fallback_blend);
+    const float low_weight_fallback_blend = max(0.0f, 1.0f - (weight_accum / (8.0f / 4.0f)));
+    const float4 blurry_sh_y = diffuse_accum * rcp(weight_accum + 0.0001f);
+    const float2 blurry_cocg = diffuse2_accum * rcp(weight_accum + 0.0001f);
+    const float4 pixel_sh_y = push.attach.rtgi_diffuse_before.get()[pixel_index];
+    const float2 pixel_cocg = push.attach.rtgi_diffuse2_before.get()[pixel_index].rg;
 
-    push.attach.rtgi_diffuse_blurred.get()[halfres_pixel_index] = blurred_sh_y;
-    push.attach.rtgi_diffuse2_blurred.get()[halfres_pixel_index] = blurred_cocg;
+    push.attach.rtgi_diffuse_blurred.get()[pixel_index] = lerp(blurry_sh_y, pixel_sh_y, low_weight_fallback_blend);
+    push.attach.rtgi_diffuse2_blurred.get()[pixel_index] = lerp(blurry_cocg, pixel_cocg, low_weight_fallback_blend);
 }
